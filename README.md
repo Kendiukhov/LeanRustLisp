@@ -221,6 +221,7 @@ INSTA_UPDATE=always cargo test -p cli
 - `stdlib/`: prelude API/platform files (`prelude_api.lrl`, `prelude_impl_dynamic.lrl`, `prelude_impl_typed.lrl`)
 - `tests/`: `.lrl` programs for integration/regression
 - `cli/tests/`: pipeline, backend, diagnostics, and conformance tests
+- [Lean proofs and affine capture experiments](paper/spin_2027/experiments/README.md) with instructions for checking the recorded results
 
 ## Documentation Links
 

@@ -1,0 +1,6 @@
+{
+ "cli": "target/release/cli",
+ "files": 100,
+ "same": 100,
+ "diffs": []
+}

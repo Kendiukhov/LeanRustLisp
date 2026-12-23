@@ -9,6 +9,8 @@ import LRL.Affine.Substitution
 import LRL.Affine.Coercion
 import LRL.Affine.Semantics
 import LRL.Affine.Examples
+import LRL.FoldSafety
+import LRL.Delay
 
 /-!
 # LRL mechanization entry point
@@ -52,13 +54,25 @@ captured environment), `let`, `consume`/`read` of resources, an iterator
   `read_after_consume`, `reads_then_consumes`, `eta_compound_needs_fnOnce`,
   `double_use_rejected`, `fnOnce_called_twice_rejected`.
 
+## Part 3 — fixed token demands in saturated folds
+
+* LRL.Recursor models the initial capture and repeatability checks for
+  payload-bearing cases. The checker below handles arbitrary finite
+  constructor arities. Its converse assumes a freely generated input
+  family with a leaf. The length-indexed example shows why.
+* LRL.FoldSafety connects the resulting resource schedules to Part 2.
+  It proves safety for the projected requests, without evaluating LRL terms.
+* LRL.Delay models a single application of the delayed fold on a unary
+  chain with an exact length index and arbitrary terminal demand lists.
+
 ## What is NOT mechanized
 
-* Dependent types (universe levels, Π with dependency, inductive families);
+* The type theory of LRL (universes, dependent Π, inductive families);
   `Dependent.lean` is a scaffold with a `sorry` and is not imported here.
 * The kernel's full recursor rule (fields, induction hypotheses, branching
   types), fixpoints, constructors and borrows of the real calculus; the
   affine core has one iterator on `Nat` without the predecessor argument.
+  Part 3 separately covers branching with fixed demands on outer tokens.
 * Reads after a move through a closure that captured by READ: the judgment,
   like the kernel's, does not rule them out (`read_after_consume`); that is
   the MIR borrow checker's job, which is not modelled.
@@ -159,5 +173,24 @@ abbrev MechanizedAffineSafety := @Affine.affine_safety
 #print axioms Affine.eta_compound_needs_fnOnce
 #print axioms Affine.double_use_rejected
 #print axioms Affine.fnOnce_called_twice_rejected
+
+-- Part 3: new fold results and their connection to the earlier calculus.
+#check @Recursor.accepts_iff_shallow
+#check @Recursor.schedules_iff
+#check @Recursor.fold_safety
+#check @Delay.delayed_trace
+#print axioms Recursor.small_witness
+#print axioms Recursor.accepts_iff
+#print axioms Recursor.accepts_iff_shallow
+#print axioms Recursor.chain_demand
+#print axioms Recursor.length_gap
+#print axioms Affine.schedule_owned_iff
+#print axioms Affine.schedule_safety
+#print axioms Recursor.schedules_iff
+#print axioms Recursor.fold_safety
+#print axioms Delay.delayed_trace
+#print axioms Delay.delayed_provenance
+#print axioms Delay.delayed_nodup
+#print axioms Delay.delayed₂_nodup
 
 end LRL
