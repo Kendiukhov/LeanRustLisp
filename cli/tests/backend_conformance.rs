@@ -4,12 +4,9 @@ use frontend::diagnostics::{DiagnosticCollector, Level};
 use frontend::macro_expander::{Expander, MacroBoundaryPolicy};
 use kernel::ast::Term;
 use kernel::checker::Env;
-use mir::codegen::{
-    codegen_body, codegen_constant, codegen_prelude, codegen_recursors, sanitize_name,
-};
+use mir::codegen::{codegen_body, codegen_prelude, codegen_recursors, sanitize_name};
 use mir::typed_codegen::{codegen_program, TypedBody, TypedProgram};
-use mir::types::{AdtId, CtorId, IdRegistry};
-use mir::Literal;
+use mir::types::IdRegistry;
 use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash, Hasher};
@@ -476,47 +473,11 @@ fn build_typed_program(defs: &[LoweredDef], main_name: Option<String>) -> TypedP
     }
 }
 
-fn build_dynamic_code(
-    env: &Env,
-    ids: &IdRegistry,
-    defs: &[LoweredDef],
-    main_name: Option<String>,
-) -> String {
+fn build_dynamic_code(env: &Env, defs: &[LoweredDef], main_name: Option<String>) -> String {
     let mut code = String::new();
     code.push_str("#![allow(dead_code, unused_variables, unused_parens, unreachable_patterns)]\n");
     code.push_str(&codegen_prelude());
     code.push('\n');
-
-    let mut ind_names: Vec<_> = env.inductives.keys().cloned().collect();
-    ind_names.sort();
-    for name in ind_names {
-        if let Some(decl) = env.inductives.get(&name) {
-            for (i, ctor) in decl.ctors.iter().enumerate() {
-                let safe_ctor_name = sanitize_name(&ctor.name);
-                let mut arity = 0;
-                let mut ty = &ctor.ty;
-                while let Term::Pi(_, body, _, _) = &**ty {
-                    arity += 1;
-                    ty = body;
-                }
-                let ctor_id = ids
-                    .ctor_id(&name, i)
-                    .unwrap_or_else(|| CtorId::new(AdtId::new(&name), i));
-                let runtime_arity = ids
-                    .adt_layouts()
-                    .get(&ctor_id.adt)
-                    .and_then(|layout| layout.variants.get(i))
-                    .map(|variant| variant.fields.len())
-                    .unwrap_or(arity);
-                let ctor_val_code =
-                    codegen_constant(&Literal::InductiveCtor(ctor_id, arity, runtime_arity), 0);
-                code.push_str(&format!(
-                    "fn {}() -> Value {{ {} }}\n",
-                    safe_ctor_name, ctor_val_code
-                ));
-            }
-        }
-    }
 
     let mut closure_idx = 0usize;
     for def in defs {
@@ -750,7 +711,7 @@ fn run_overlap_case(case: &ConformanceCase) -> Result<(), String> {
             e.code()
         )
     })?;
-    let dynamic_code = build_dynamic_code(&env, &ids, &defs, main_name);
+    let dynamic_code = build_dynamic_code(&env, &defs, main_name);
 
     let typed_exec = execute_generated_rust(&typed_code);
     let dynamic_exec = execute_generated_rust(&dynamic_code);

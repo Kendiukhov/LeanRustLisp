@@ -4,11 +4,9 @@ use frontend::diagnostics::DiagnosticCollector;
 use frontend::macro_expander::{Expander, MacroBoundaryPolicy};
 use kernel::ast::Term;
 use kernel::checker::{Builtin, Env};
-use mir::codegen::{
-    codegen_body, codegen_constant, codegen_prelude, codegen_recursors, sanitize_name,
-};
+use mir::codegen::{codegen_body, codegen_prelude, codegen_recursors, sanitize_name};
 use mir::typed_codegen::{codegen_program, TypedBody, TypedProgram};
-use mir::types::{AdtId, CtorId, IdRegistry, MirType};
+use mir::types::{AdtId, IdRegistry, MirType};
 use mir::Literal;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -306,47 +304,11 @@ fn build_typed_program(defs: &[LoweredDef], main_name: Option<String>) -> TypedP
     }
 }
 
-fn build_dynamic_code(
-    env: &Env,
-    ids: &IdRegistry,
-    defs: &[LoweredDef],
-    main_name: Option<String>,
-) -> String {
+fn build_dynamic_code(env: &Env, defs: &[LoweredDef], main_name: Option<String>) -> String {
     let mut code = String::new();
     code.push_str("#![allow(dead_code, unused_variables, unused_parens, unreachable_patterns)]\n");
     code.push_str(&codegen_prelude());
     code.push('\n');
-
-    let mut ind_names: Vec<_> = env.inductives.keys().cloned().collect();
-    ind_names.sort();
-    for name in ind_names {
-        if let Some(decl) = env.inductives.get(&name) {
-            for (i, ctor) in decl.ctors.iter().enumerate() {
-                let safe_ctor_name = sanitize_name(&ctor.name);
-                let mut arity = 0;
-                let mut ty = &ctor.ty;
-                while let Term::Pi(_, body, _, _) = &**ty {
-                    arity += 1;
-                    ty = body;
-                }
-                let ctor_id = ids
-                    .ctor_id(&name, i)
-                    .unwrap_or_else(|| CtorId::new(AdtId::new(&name), i));
-                let runtime_arity = ids
-                    .adt_layouts()
-                    .get(&ctor_id.adt)
-                    .and_then(|layout| layout.variants.get(i))
-                    .map(|variant| variant.fields.len())
-                    .unwrap_or(arity);
-                let ctor_val_code =
-                    codegen_constant(&Literal::InductiveCtor(ctor_id, arity, runtime_arity), 0);
-                code.push_str(&format!(
-                    "fn {}() -> Value {{ {} }}\n",
-                    safe_ctor_name, ctor_val_code
-                ));
-            }
-        }
-    }
 
     let mut closure_idx = 0usize;
     for def in defs {
@@ -1232,7 +1194,7 @@ fn typed_backend_matches_dynamic_output_for_stage1_program() {
     let (env, ids, defs, main_name) = lower_program(source, false, false);
     let program = build_typed_program(&defs, main_name.clone());
     let typed_code = codegen_program(&env, &ids, &program).expect("typed codegen failed");
-    let dynamic_code = build_dynamic_code(&env, &ids, &defs, main_name);
+    let dynamic_code = build_dynamic_code(&env, &defs, main_name);
 
     let typed_output = compile_and_run(&typed_code);
     let dynamic_output = compile_and_run(&dynamic_code);
@@ -1274,7 +1236,7 @@ fn typed_backend_matches_dynamic_output_for_parametric_adt_program() {
     let (env, ids, defs, main_name) = lower_program(source, false, false);
     let program = build_typed_program(&defs, main_name.clone());
     let typed_code = codegen_program(&env, &ids, &program).expect("typed codegen failed");
-    let dynamic_code = build_dynamic_code(&env, &ids, &defs, main_name);
+    let dynamic_code = build_dynamic_code(&env, &defs, main_name);
 
     assert!(
         typed_code.contains("enum lrl_Box<T0>"),
@@ -2100,7 +2062,7 @@ fn typed_backend_matches_dynamic_output_for_higher_order_program() {
     let (env, ids, defs, main_name) = lower_program(source, false, false);
     let program = build_typed_program(&defs, main_name.clone());
     let typed_code = codegen_program(&env, &ids, &program).expect("typed codegen failed");
-    let dynamic_code = build_dynamic_code(&env, &ids, &defs, main_name);
+    let dynamic_code = build_dynamic_code(&env, &defs, main_name);
 
     let typed_output = compile_and_run(&typed_code);
     assert_eq!(
@@ -2251,7 +2213,7 @@ fn typed_backend_differential_parity_for_deterministic_nat_subset() {
         let program = build_typed_program(&defs, main_name.clone());
         let typed_code = codegen_program(&env, &ids, &program)
             .unwrap_or_else(|e| panic!("typed codegen failed for {}: {}", case_name, e));
-        let dynamic_code = build_dynamic_code(&env, &ids, &defs, main_name);
+        let dynamic_code = build_dynamic_code(&env, &defs, main_name);
 
         assert!(
             !typed_code.contains("Value::"),
@@ -2278,7 +2240,7 @@ fn typed_backend_generated_nat_chain_cases_match_dynamic() {
         let typed_code = codegen_program(&env, &ids, &program).unwrap_or_else(|e| {
             panic!("typed codegen failed for generated depth {}: {}", depth, e)
         });
-        let dynamic_code = build_dynamic_code(&env, &ids, &defs, main_name);
+        let dynamic_code = build_dynamic_code(&env, &defs, main_name);
         let typed_output = compile_and_run(&typed_code);
         let dynamic_output = compile_and_run(&dynamic_code);
 

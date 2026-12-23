@@ -220,14 +220,6 @@ impl std::fmt::Debug for Value {
     }
 }
 
-fn runtime_refcell_borrow_check(_value: &Value) {
-    // TODO: hook into RefCell runtime representation
-}
-
-fn runtime_mutex_lock(_value: &Value) {
-    // TODO: hook into Mutex runtime representation
-}
-
 fn runtime_bounds_check(container: &Value, index: &Value) {
     let idx = match index {
         Value::Nat(n) => *n as usize,
@@ -506,18 +498,13 @@ fn runtime_print_text(value: Value) -> Value {
 
 fn runtime_read_file_text(path: Value) -> Value {
     let path_string = runtime_text_to_string(&path);
-    match std::fs::read_to_string(&path_string) {
-        Ok(contents) => runtime_string_to_text(&contents),
-        Err(err) => panic!("read_file failed for '{}': {}", path_string, err),
-    }
+    runtime_string_to_text(&runtime_read_utf8(&path_string))
 }
 
 fn runtime_write_file_text(path: Value, contents: Value) -> Value {
     let path_string = runtime_text_to_string(&path);
     let content_string = runtime_text_to_string(&contents);
-    if let Err(err) = std::fs::write(&path_string, content_string.as_bytes()) {
-        panic!("write_file failed for '{}': {}", path_string, err);
-    }
+    runtime_write_utf8(&path_string, &content_string);
     contents
 }
 
@@ -735,7 +722,7 @@ fn rec_list_impl(t_val: Value, nil_case: Value, cons_case: Value, l_val: Value) 
         _ => panic!("Expected List")
     }
 }
-"#.to_string()
+"#.to_string() + include_str!("native_runtime.rs")
 }
 
 /// Generates Rust code for a MIR Body using a state-machine approach.
@@ -832,17 +819,10 @@ fn codegen_statement(stmt: &Statement, is_closure: bool, closure_base: usize) ->
 
 fn codegen_runtime_check(check: &RuntimeCheckKind, is_closure: bool) -> String {
     match check {
-        RuntimeCheckKind::RefCellBorrow { local } => {
-            let value = codegen_place_read(&Place::from(*local), is_closure);
-            format!(
-                "                runtime_refcell_borrow_check(&{});\n",
-                value
-            )
+        RuntimeCheckKind::RefCellBorrow { .. } => {
+            "                runtime_refcell_borrow_check();\n".to_string()
         }
-        RuntimeCheckKind::MutexLock { local } => {
-            let value = codegen_place_read(&Place::from(*local), is_closure);
-            format!("                runtime_mutex_lock(&{});\n", value)
-        }
+        RuntimeCheckKind::MutexLock { .. } => "                runtime_mutex_lock();\n".to_string(),
         RuntimeCheckKind::BoundsCheck { local, index } => {
             let container = codegen_place_read(&Place::from(*local), is_closure);
             let idx = codegen_place_read(&Place::from(*index), is_closure);
@@ -1382,6 +1362,7 @@ mod tests {
             "LrlRefMut",
             "runtime_index",
             "runtime_bounds_check",
+            "__lrl_ctor_42_0",
             "rec_Nat_entry_0",
             "rec_list_impl",
             "closure_3",

@@ -1538,7 +1538,7 @@ impl Env {
                 }
             }
 
-            // For WellFounded definitions, verify termination via well-founded recursion.
+            // The accessibility annotation alone cannot justify a recursive definition.
             if def.totality == Totality::WellFounded {
                 if let Some(ref val) = def.value {
                     let wf_info = def
@@ -3369,6 +3369,8 @@ impl WellFoundedCtx {
 /// Detailed errors for well-founded recursion
 #[derive(Debug, Clone)]
 pub enum WellFoundedError {
+    /// Recursive calls cannot yet be certified by the accessibility checker.
+    UnsupportedRecursion,
     /// The accessibility proof has the wrong type
     InvalidAccProof {
         expected_type: String,
@@ -3392,6 +3394,10 @@ pub enum WellFoundedError {
 impl std::fmt::Display for WellFoundedError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            WellFoundedError::UnsupportedRecursion => write!(
+                f,
+                "recursive well-founded definitions are unsupported. Use structural recursion"
+            ),
             WellFoundedError::InvalidAccProof {
                 expected_type,
                 actual_type,
@@ -3432,13 +3438,10 @@ impl std::fmt::Display for WellFoundedError {
     }
 }
 
-/// Check termination using a well-founded relation
-/// This is more general than structural recursion but requires explicit proofs
+/// Validate the accessibility annotation of a nonrecursive definition.
 ///
-/// Well-founded recursion works by:
-/// 1. The function takes an extra "accessibility proof" argument: Acc R x
-/// 2. To recurse on y, we need to show R y x and extract Acc R y from our proof
-/// 3. The Acc.rec eliminator ensures this pattern terminates
+/// Recursive definitions must use the structural termination checker until we can
+/// verify that each recursive call uses a strictly smaller accessibility proof.
 pub fn check_wellfounded_termination(
     env: &Env,
     def_name: &str,
@@ -3506,9 +3509,15 @@ pub fn check_wellfounded_termination(
             )
         })?;
 
-    // 5. Check that recursive calls are justified by Acc.rec usage.
-    let num_params = param_types.len();
-    let inner_body = peel_lambdas(body, num_params);
+    // Inspect the entire term, including annotations and escaping references.
+    let refers_to_self = |node: &Term| matches!(node, Term::Const(name, _) if name == def_name);
+    if !term_mentions(ty, &refers_to_self) && !term_mentions(body, &refers_to_self) {
+        return Ok(());
+    }
+
+    // Preserve specific diagnostics for malformed calls. Even a matching target
+    // under Acc.rec can come from an unrelated binder or a user-defined Acc.
+    let inner_body = peel_lambdas(body, param_types.len());
     let wf_ctx = WellFoundedCtx::new(
         spec.relation.clone(),
         spec.value_type.clone(),
@@ -3516,7 +3525,7 @@ pub fn check_wellfounded_termination(
         acc_param_pos,
     );
     check_wellfounded_calls(def_name, &inner_body, &wf_ctx, acc_decl)?;
-    Ok(())
+    Err(wf_error(def_name, WellFoundedError::UnsupportedRecursion))
 }
 
 /// Check if a type represents a well-foundedness proof: forall x : T, Acc R x
@@ -3590,7 +3599,7 @@ fn acc_proof_target_from_term(t: &Rc<Term>, ctx: &WellFoundedCtx) -> Option<Rc<T
     None
 }
 
-/// Check that recursive calls in a well-founded recursive function are valid
+/// Diagnose malformed recursive calls. Success does not establish termination.
 fn check_wellfounded_calls(
     def_name: &str,
     t: &Rc<Term>,
@@ -3603,13 +3612,12 @@ fn check_wellfounded_calls(
     };
 
     match &**t {
-        Term::Const(name, _) if name == def_name => {
-            // Bare reference to the function - OK (checked when applied)
-            Ok(())
-        }
+        Term::Const(name, _) if name == def_name => Err(TypeError::TerminationError {
+            def_name: def_name.to_string(),
+            details: TerminationErrorDetails::BareRecursiveReference,
+        }),
         Term::App(_, _, _) => {
-            // Check if this is an application of Acc.rec
-            // Acc.rec provides smaller accessibility proofs to its argument
+            // Track apparent accessibility proofs in Acc.rec branches for diagnostics.
             if let Some((ind_name, args)) = extract_rec_app(t) {
                 if ind_name == "Acc" {
                     let num_params = acc_decl.num_params;

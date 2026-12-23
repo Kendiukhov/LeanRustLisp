@@ -45,6 +45,10 @@ mod tests {
                     "Expected name starting with x_g, got {}",
                     n
                 );
+                // A user typing the generated key cannot produce a free symbol
+                // that would resolve to this binder.
+                let parsed = Parser::new(n).parse().expect("parse the binder key");
+                assert!(matches!(parsed[0].kind, surface::SyntaxKind::Index(..)));
             }
             _ => panic!("Expected Lam"),
         }

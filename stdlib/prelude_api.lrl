@@ -162,38 +162,36 @@
   (ctor refl (pi A (sort 1) (pi a A (Eq A a a))))
 )
 
-;; Print helpers: typed backend special-cases these names to emit println!.
-;; Dynamic backend keeps them as pure identity functions.
-(def print_nat (pi #[fn] n Nat Nat)
+;; Both native backends supply printing and file IO. The bodies below are
+;; opaque so that conversion cannot treat effects as identity functions.
+(def opaque print_nat (pi #[fn] n Nat Nat)
   (lam #[fn] n Nat n)
 )
 
-(def print_bool (pi #[fn] b Bool Bool)
+(def opaque print_bool (pi #[fn] b Bool Bool)
   (lam #[fn] b Bool b)
 )
 
-(def print_float (pi #[fn] f Float Float)
+(def opaque print_float (pi #[fn] f Float Float)
   (lam #[fn] f Float f)
 )
 
-;; Text/IO helpers: typed backend special-cases these names.
-;; Dynamic backend keeps these definitions pure.
-(def print_text (pi #[fn] t Text Text)
+(def opaque print_text (pi #[fn] t Text Text)
   (lam #[fn] t Text t)
 )
 
 ;; User-facing print entrypoint for string/text values.
-(def print (pi #[fn] t Text Text)
+(def opaque print (pi #[fn] t Text Text)
   (lam #[fn] t Text
     (print_text t))
 )
 
-;; File IO surface. Typed backend executes side effects; dynamic backend is pure.
-(def read_file (pi #[fn] path Text Text)
+;; File errors terminate the native program with a nonzero exit status.
+(def opaque read_file (pi #[fn] path Text Text)
   (lam #[fn] path Text path)
 )
 
-(def write_file (pi #[fn] path Text (pi #[fn] contents Text Text))
+(def opaque write_file (pi #[fn] path Text (pi #[fn] contents Text Text))
   (lam #[fn] path Text
     (lam #[fn] contents Text
       contents))

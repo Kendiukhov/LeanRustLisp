@@ -72,7 +72,7 @@ any other definition. Implicit arguments (`{A}`, `{n}`) are inferred everywhere.
   on, transitively (`collect_axioms_rec` in `add_definition`, `kernel/src/checker.rs`), and
   rejects a `def` (neither `noncomputable` nor `unsafe`) with a non-empty set (`K0023`); the CLI
   prints `Definition '...' depends on axioms: ...` for admitted definitions with axioms. For
-  `vectors.lrl`, `lrl run` and `lrl --require-axiom-tags run` print nothing and exit 0, and the
+  `vectors.lrl`, `lrl check` and `lrl --require-axiom-tags check` print nothing and exit 0, and the
   kernel-only harness (below) reports `statement_sort=Prop totality=Total noncomputable=false
   axioms=[]` for every theorem (the kernel infers `Sort 0` for each statement, so each value is a
   proof) and re-checks each value against its statement with the kernel type checker.
@@ -117,7 +117,7 @@ negative variant.
 
 ```sh
 case_studies/lrl/run_vectors.sh                   # builds the CLI unless LRL=<cli binary> is set
-lrl run case_studies/lrl/vectors.lrl              # checks everything; prints nothing
+lrl check case_studies/lrl/vectors.lrl            # validate without executing main
 lrl run case_studies/lrl/vectors.lrl --backend typed
 lrl compile case_studies/lrl/vectors.lrl --backend dynamic -o build/vectors && build/vectors
 cargo run --manifest-path case_studies/tools/vectors_kernel_check/Cargo.toml -- case_studies/lrl/vectors.lrl
@@ -125,7 +125,7 @@ cargo run --manifest-path case_studies/tools/vectors_kernel_check/Cargo.toml -- 
 
 ### Observed results
 
-From `results_vectors.md` (CLI binary sha256 prefix recorded there):
+The table reproduces `results_vectors.md` for the recorded binary. Its default `run` performed the checks now available through `check`.
 
 | Command | Outcome |
 |---|---|
@@ -299,12 +299,12 @@ lrl run case_studies/lrl/protocol.lrl --backend typed
 lrl run case_studies/lrl/neg/protocol_send_twice.lrl
 ```
 
-`lrl run <file>` without `--backend typed` checks every definition (elaboration, kernel, MIR)
-but does not execute `main`; use `compile` or `run --backend typed` to run the program.
+Use `lrl check <file>` for elaboration, kernel and MIR checks alone. Both `lrl run <file>`
+and `lrl run <file> --backend typed` execute an explicit `main`.
 
 ### Observed results
 
-From `results_protocol.md` (CLI binary sha256 prefix recorded there):
+The table reproduces `results_protocol.md` for the recorded binary. Its default `run` performed the checks now available through `check`.
 
 | Command | Outcome |
 |---|---|

@@ -1,6 +1,5 @@
 use crate::compiler;
 use crate::driver::{self, PipelineOptions};
-use crate::repl;
 use anyhow::{anyhow, bail, Context, Result};
 use frontend::diagnostics::{DiagnosticCollector, Level};
 use frontend::macro_expander::{Expander, MacroBoundaryPolicy};
@@ -261,64 +260,13 @@ pub fn run_workspace_package(cwd: &Path, package_name: Option<&str>) -> Result<(
     Ok(())
 }
 
-/// `run <file.lrl>` with the default dynamic backend: loads the dynamic prelude stack and
-/// processes the file through the driver (definitions are admitted, top-level expressions are
-/// evaluated). Honours the global CLI flags carried by `options` (`--trace-macros`,
-/// `--panic-free`, `--macro-boundary-warn`, `--require-axiom-tags`, `--allow-redefine`,
-/// `--allow-axioms`) exactly like the legacy `cli <file.lrl>` mode; `options.backend` is not
-/// used. Returns an error (so the CLI exits with a non-zero status) if any top-level form of
-/// the file was rejected.
-pub fn run_workspace_file(file: &Path, options: compiler::CompileOptions) -> Result<()> {
-    let mut env = Env::new();
-    let mut expander = Expander::new();
-    expander.trace_verbose = options.trace_macros;
-    expander.set_macro_boundary_policy(MacroBoundaryPolicy::Deny);
-    load_prelude(&mut env, &mut expander)?;
-    expander.set_macro_boundary_policy(if options.macro_boundary_warn {
-        MacroBoundaryPolicy::Warn
-    } else {
-        MacroBoundaryPolicy::Deny
-    });
-    env.set_allow_redefinition(options.allow_redefine);
-
-    let path = file
-        .to_str()
-        .ok_or_else(|| anyhow!("file path '{}' is not valid UTF-8", file.display()))?;
-    let report = repl::run_file(
-        path,
-        &mut env,
-        &mut expander,
-        repl::RunFileOptions {
-            verbose: false,
-            panic_free: options.panic_free,
-            require_axiom_tags: options.require_axiom_tags,
-            allow_axioms: options.allow_axioms,
-            prelude_frozen: true,
-            allow_redefine: options.allow_redefine,
-        },
-    );
-    if !report.succeeded() {
-        bail!(
-            "run failed: {} error(s) reported for '{}'",
-            report.error_count,
-            file.display()
-        );
-    }
-    Ok(())
-}
-
-pub fn run_workspace_file_codegen(
-    file: &Path,
-    compile_options: compiler::CompileOptions,
-) -> Result<()> {
+/// Execute a single source file, preserving declaration-only dynamic runs.
+pub fn run_workspace_file(file: &Path, compile_options: compiler::CompileOptions) -> Result<()> {
     let path = file
         .to_str()
         .ok_or_else(|| anyhow!("file path '{}' is not valid UTF-8", file.display()))?;
 
     let build_dir = PathBuf::from("build");
-    fs::create_dir_all(&build_dir)
-        .with_context(|| format!("failed to create build directory '{}'", build_dir.display()))?;
-
     let unique_tag = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -332,15 +280,20 @@ pub fn run_workspace_file_codegen(
     let binary_path = build_dir.join(binary_name);
     let binary_path_str = binary_path.to_string_lossy().to_string();
 
-    let compiled = compiler::compile_file(path, Some(binary_path_str.clone()), compile_options);
-    if compiled.is_err() || !binary_path.exists() {
-        bail!(
-            "failed to compile '{}' for native execution",
-            file.display()
-        );
+    let compiled = compiler::process_file(
+        path,
+        compiler::FileAction::Run(binary_path_str),
+        compile_options,
+        None,
+    )
+    .map_err(|err| anyhow!("run failed for '{path}': {err}"))?;
+    if !compiled {
+        return Ok(());
     }
 
-    let status = Command::new(&binary_path).status().with_context(|| {
+    let status = Command::new(&binary_path).status();
+    let _ = fs::remove_file(&binary_path);
+    let status = status.with_context(|| {
         format!(
             "failed to execute compiled binary '{}'",
             binary_path.display()
@@ -354,9 +307,11 @@ pub fn run_workspace_file_codegen(
         );
     }
 
-    let _ = fs::remove_file(&binary_path);
     Ok(())
 }
+
+// Keep the existing public entry point for callers selecting a native backend.
+pub use run_workspace_file as run_workspace_file_codegen;
 
 pub fn run_workspace_tests(cwd: &Path) -> Result<()> {
     let status = Command::new("cargo")
@@ -927,76 +882,15 @@ fn fresh_compile_state() -> Result<(Env, Expander)> {
     let mut env = Env::new();
     let mut expander = Expander::new();
     expander.set_macro_boundary_policy(MacroBoundaryPolicy::Deny);
-    load_prelude(&mut env, &mut expander)?;
+    compiler::load_prelude(
+        &mut env,
+        &mut expander,
+        compiler::BackendMode::Dynamic,
+        false,
+        None,
+    )
+    .map_err(|err| anyhow!("{err}"))?;
     Ok((env, expander))
-}
-
-fn load_prelude(env: &mut Env, expander: &mut Expander) -> Result<()> {
-    let prelude_options = PipelineOptions {
-        prelude_frozen: false,
-        allow_redefine: false,
-        allow_axioms: true,
-        ..Default::default()
-    };
-    let mut prelude_modules = Vec::new();
-    let cli_manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let repo_root = cli_manifest_dir
-        .parent()
-        .ok_or_else(|| anyhow!("failed to compute repository root from CARGO_MANIFEST_DIR"))?;
-
-    let allow_reserved = env.allows_reserved_primitives();
-    env.set_allow_reserved_primitives(true);
-    for relative in compiler::prelude_stack_for_backend(compiler::BackendMode::Dynamic) {
-        let path = repo_root.join(relative);
-        if !path.exists() {
-            continue;
-        }
-        let content = fs::read_to_string(&path)
-            .with_context(|| format!("failed to read prelude '{}'", path.display()))?;
-        let module_id = driver::module_id_for_source(path.to_string_lossy().as_ref());
-        expander.set_macro_boundary_policy(MacroBoundaryPolicy::Deny);
-        crate::set_prelude_macro_boundary_allowlist(expander, &module_id);
-        if !prelude_modules.is_empty() {
-            expander.set_default_imports(prelude_modules.clone());
-        }
-        let mut diagnostics = DiagnosticCollector::new();
-        let _ = driver::process_code(
-            &content,
-            path.to_string_lossy().as_ref(),
-            env,
-            expander,
-            &prelude_options,
-            &mut diagnostics,
-        );
-        expander.clear_macro_boundary_allowlist();
-        if diagnostics.has_errors() {
-            let errors: Vec<String> = diagnostics
-                .diagnostics
-                .iter()
-                .filter(|diag| diag.level == Level::Error)
-                .map(|diag| diag.message_with_code())
-                .collect();
-            bail!(
-                "failed to load prelude '{}': {}",
-                path.display(),
-                errors.join(" | ")
-            );
-        }
-        prelude_modules.push(module_id);
-    }
-    env.set_allow_reserved_primitives(allow_reserved);
-
-    if !prelude_modules.is_empty() {
-        env.init_marker_registry().map_err(|err| {
-            anyhow!(
-                "failed to initialize marker registry from prelude: {:?}",
-                err
-            )
-        })?;
-        expander.set_default_imports(prelude_modules);
-    }
-    expander.set_macro_boundary_policy(MacroBoundaryPolicy::Deny);
-    Ok(())
 }
 
 fn package_source_files(package: &ResolvedPackage) -> Result<Vec<PathBuf>> {

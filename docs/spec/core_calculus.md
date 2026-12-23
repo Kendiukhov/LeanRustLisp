@@ -79,7 +79,7 @@ The kernel supports classical logic via axioms (e.g., Excluded Middle, Choice).
 ## 7. Completeness & Totality
 
 *   **Total Fragment**: Definitions involved in types must be terminating.
-    *   Structural recursion (via `Rec`) or well-founded recursion (via `Acc`) is enforced.
+    *   Use structural recursion for total recursive definitions. The kernel rejects self-reference in definitions marked `WellFounded` (`K0019`). A user-defined `Acc` family cannot certify a recursive call. The API still validates accessibility annotations on nonrecursive definitions.
     *   General recursion (`fix`) is **rejected** in total definitions.
 *   **Partial Fragment**: General recursion is allowed and cannot participate in definitional equality during type checking. Partial definitions must return an effect type (e.g., `Comp A`), and the kernel enforces this requirement.
     *   `fix` is the only general-recursion form; it is permitted only in `partial` defs. A top-level expression may not contain `fix` either (`C0008`): expressions are evaluated for display, and a looping fixpoint there aborted the process.

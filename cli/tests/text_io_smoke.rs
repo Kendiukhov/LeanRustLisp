@@ -45,14 +45,14 @@ fn assert_compilation_success(output: &Output, context: &str, bin_path: &Path) {
     );
 }
 
-fn compile_and_run(
+fn compile_and_execute(
     repo_root: &Path,
     source_path: &Path,
     output_bin: &Path,
     run_cwd: &Path,
     backend: &str,
     context: &str,
-) -> String {
+) -> Output {
     let args = vec![
         "compile".to_string(),
         source_path.to_string_lossy().to_string(),
@@ -64,10 +64,28 @@ fn compile_and_run(
     let compile_output = run_cli(repo_root, &args);
     assert_compilation_success(&compile_output, context, output_bin);
 
-    let run_output = Command::new(output_bin)
+    Command::new(output_bin)
         .current_dir(run_cwd)
         .output()
-        .expect("failed to execute compiled binary");
+        .expect("failed to execute compiled binary")
+}
+
+fn compile_and_run(
+    repo_root: &Path,
+    source_path: &Path,
+    output_bin: &Path,
+    run_cwd: &Path,
+    backend: &str,
+    context: &str,
+) -> String {
+    let run_output = compile_and_execute(
+        repo_root,
+        source_path,
+        output_bin,
+        run_cwd,
+        backend,
+        context,
+    );
     assert!(
         run_output.status.success(),
         "compiled binary failed for {}\nstdout:\n{}\nstderr:\n{}",
@@ -91,6 +109,58 @@ fn lrl_string_literal(raw: &str) -> String {
 fn text_io_test_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn assert_runtime_failure(name: &str, source: &str, expected: &str) {
+    let _guard = text_io_test_lock().lock().unwrap();
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let temp_dir = unique_temp_dir(name);
+    let source_path = temp_dir.join("main.lrl");
+    fs::write(&source_path, source).unwrap();
+    for backend in ["dynamic", "typed"] {
+        let binary = temp_dir.join(format!("{backend}{}", std::env::consts::EXE_SUFFIX));
+        let output =
+            compile_and_execute(repo_root, &source_path, &binary, &temp_dir, backend, name);
+        assert_eq!(output.status.code(), Some(1), "{backend} {name}");
+        assert!(output.stdout.is_empty(), "{backend} continued after {name}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.starts_with(expected), "{backend}: {stderr}");
+    }
+    fs::remove_dir_all(temp_dir).unwrap();
+}
+
+#[test]
+fn both_backends_report_file_errors_instead_of_returning_text() {
+    // Missing input and a directory as output fail even when tests run with write privileges.
+    assert_runtime_failure(
+        "read",
+        r#"(def main Text (read_file "x"))"#,
+        "read_file failed for 'x':",
+    );
+    assert_runtime_failure(
+        "write",
+        r#"(def main Text (write_file "." "x"))"#,
+        "write_file failed for '.':",
+    );
+}
+
+#[test]
+fn unsupported_runtime_checks_stop_before_printing() {
+    // Moving the local forces the NLL-inserted check to run before the print.
+    assert_runtime_failure(
+        "refcell",
+        r#"(unsafe main Text
+              (let value (RefCell Text) (mk_refcell "x")
+                (let used (RefCell Text) value (print "y"))))"#,
+        "RefCell borrow checks are not implemented",
+    );
+    assert_runtime_failure(
+        "mutex",
+        r#"(unsafe main Text
+              (let value (Mutex Text) (mk_mutex "x")
+                (let used (Mutex Text) value (print "y"))))"#,
+        "Mutex locking is not implemented",
+    );
 }
 
 #[test]

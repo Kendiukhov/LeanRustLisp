@@ -18,6 +18,11 @@ pub struct Desugarer {
     gensym_counter: usize,
 }
 
+/// Recover a binder's original spelling for diagnostics. See `gensym`.
+pub(crate) fn source_binder_name(key: &str) -> &str {
+    key.rsplit_once("_g[").map_or(key, |(name, _)| name)
+}
+
 impl Default for Desugarer {
     fn default() -> Self {
         Self::new()
@@ -32,10 +37,12 @@ impl Desugarer {
         Desugarer { gensym_counter: 0 }
     }
 
+    /// Brackets delimit indexing syntax in the reader, so this key cannot
+    /// collide with a free symbol. Only references resolved by scope get it.
     fn gensym(&mut self, base_name: &str) -> String {
         let id = self.gensym_counter;
         self.gensym_counter += 1;
-        format!("{}_g{}", base_name, id)
+        format!("{base_name}_g[{id}]")
     }
 
     fn scopes_compatible(reference_scopes: &[ScopeId], definition_scopes: &[ScopeId]) -> bool {

@@ -15,7 +15,7 @@ Implemented in the current tree:
 - Workspace crates: `kernel`, `frontend`, `mir`, `codegen`, `cli`
 - End-to-end pipeline: parse -> macro expansion -> elaboration -> kernel checks -> MIR lowering -> MIR typing/ownership/NLL checks -> Rust codegen
 - CLI modes:
-  - interpret a file
+  - check a file, evaluate top-level expressions, or execute a native entry point
   - interactive REPL
   - compile to native binary (`typed`, `dynamic`, `auto` backend modes)
 - Macro tooling (`--expand-1`, `--expand-full`, `--trace-expand`, `--trace-macros`)
@@ -52,8 +52,9 @@ Alpha constraints you should expect:
 ### Prerequisites
 
 - For prebuilt CLI binaries: no repo build step is required.
-- For `compile` / `compile-mir`: Rust (`rustc`) is still required.
+- Native execution and compilation require `rustc` on your PATH. Checking a file and using the REPL work without it.
 - For building from source: Rust toolchain (`cargo`, `rustc`).
+- See [build instructions](docs/dev/build.md) for target directory configuration and macOS linker troubleshooting.
 
 ### Use prebuilt binary package (no `cargo build`)
 
@@ -64,17 +65,15 @@ This repository now includes a host-target package under:
 The package layout is:
 
 - `cli` (prebuilt executable)
-- `stdlib/` (runtime prelude + stdlib files)
+- `stdlib/` (library sources)
 
-Run from inside the package directory so relative `stdlib/...` paths resolve:
+New builds embed the default prelude. You can move the executable to another directory. Rebuild the CLI after changing the prelude. Older packages may still require their adjacent `stdlib/` directory.
 
 ```bash
 cd dist/aarch64-apple-darwin
 ./cli --help
 ./cli run /absolute/path/to/program.lrl --backend typed
 ```
-
-If you use `compile` or `compile-mir` from that binary, `rustc` must be installed because those commands invoke Rust compilation.
 
 ### CI native binary packages (Linux/Windows/macOS)
 
@@ -111,30 +110,26 @@ Windows package note: executable name is `cli.exe`; Linux/macOS use `cli`.
 cargo build
 ```
 
-### Run a program (`run` command)
+### Check and run a file
 
 ```bash
-cargo run -p cli -- run tests/simple_test.lrl
-```
-
-For visible `print` side effects, use typed backend:
-
-```bash
+cargo run -p cli -- check tests/hello.lrl
+cargo run -p cli -- run tests/hello.lrl
 cargo run -p cli -- run tests/hello.lrl --backend typed
 ```
 
-Notes:
+`check` validates the source through the driver, including kernel and MIR checks. It skips expression evaluation, native code generation and execution. Use it for validation scripts.
 
-- `run` defaults to `--backend dynamic`.
-- `--backend typed` for `run` is currently supported for direct `.lrl` file targets.
-- Program entry is a top-level definition (the last deployed `def`), for example:
+For a single file, `run` defaults to the dynamic backend. Both native backends execute printing and file operations. A definition named `main` in the file's module takes priority over `entry` and any later helpers.
 
 ```lisp
 (def main Text
   (print "Hello, world!"))
 ```
 
-A bare top-level expression like `(print "Hello, world!")` is not used as executable entry.
+Without either name, default `run` retains the declaration and top-level expression evaluator. For compatibility, `compile` and explicit typed or auto runs fall back to the last definition with a body. A bare top-level expression has no native entry point. Workspace package targets keep their existing loading behavior.
+
+The evaluator leaves opaque runtime operations unevaluated. Put effects in `main` or `entry` to execute them. See the [prelude contract](docs/spec/prelude_api.md) and [open language design questions](docs/dev/language-design.md).
 
 ### Run a program (interpreter shortcut)
 

@@ -9,7 +9,7 @@
 #         VECTORS_KERNEL_CHECK_TARGET_DIR  cargo target dir of the kernel-only harness
 #                       (default: case_studies/tools/vectors_kernel_check/target)
 #         SKIP_KERNEL_CHECK=1  skip the kernel-only harness
-# The CLI is run from the repository root (it finds stdlib/ relative to the current directory).
+# Run from the repository root to resolve the case-study paths.
 # The typed backend writes its generated Rust into the repository's build/ (gitignored).
 # Compatible with the macOS system bash (3.2).
 
@@ -60,19 +60,19 @@ P=case_studies/lrl/vectors.lrl
   echo "|---|---|---|"
 } > "$OUT"
 
-# run (default dynamic backend): elaboration, kernel admission, MIR checks; does not execute main.
-"$LRL" run "$P" > "$LOGS/run_dyn.log" 2>&1; ec=$?
+# Validate declarations without executing the program.
+"$LRL" check "$P" > "$LOGS/run_dyn.log" 2>&1; ec=$?
 strip < "$LOGS/run_dyn.log" > "$LOGS/run_dyn.txt"
 e=$(first_error "$LOGS/run_dyn.txt" | tr '\t' ' ' | cut_msg | esc)
 nax=$(grep -c -E "depends on (axioms|axiom)" "$LOGS/run_dyn.txt")
 nbytes=$(wc -c < "$LOGS/run_dyn.txt" | tr -d ' ')
-echo "| \`lrl run $P\` | $ec | ${e:-no error} ($nbytes bytes of output; lines mentioning axiom dependencies: $nax) |" >> "$OUT"
+echo "| \`lrl check $P\` | $ec | ${e:-no error} ($nbytes bytes of output; lines mentioning axiom dependencies: $nax) |" >> "$OUT"
 
-"$LRL" --require-axiom-tags run "$P" > "$LOGS/run_axtags.log" 2>&1; ec=$?
+"$LRL" --require-axiom-tags check "$P" > "$LOGS/run_axtags.log" 2>&1; ec=$?
 strip < "$LOGS/run_axtags.log" > "$LOGS/run_axtags.txt"
 e=$(first_error "$LOGS/run_axtags.txt" | tr '\t' ' ' | cut_msg | esc)
 nbytes=$(wc -c < "$LOGS/run_axtags.txt" | tr -d ' ')
-echo "| \`lrl --require-axiom-tags run $P\` | $ec | ${e:-no error} ($nbytes bytes of output) |" >> "$OUT"
+echo "| \`lrl --require-axiom-tags check $P\` | $ec | ${e:-no error} ($nbytes bytes of output) |" >> "$OUT"
 
 "$LRL" run "$P" --backend typed > "$LOGS/run_typed.log" 2>&1; ec=$?
 strip < "$LOGS/run_typed.log" > "$LOGS/run_typed.txt"
@@ -131,7 +131,7 @@ fi
 # ---------------------------------------------------------------------------------------------
 {
   echo
-  echo "## Negative variants (\`case_studies/lrl/neg/vectors_*.lrl\`), \`lrl run <file>\`"
+  echo "## Negative variants (\`case_studies/lrl/neg/vectors_*.lrl\`), \`lrl check <file>\`"
   echo
   echo "| File | What is wrong | Expected | CLI exit | Observed code | Observed message | Match |"
   echo "|---|---|---|---|---|---|---|"
@@ -146,7 +146,7 @@ vectors_vtail_direct_generic.lrl|K0021|[RecursiveFieldConsumedByIh]|direct vtail
 echo "$NEGS" | while IFS='|' read -r file code frag what; do
   [ -z "$file" ] && continue
   f="case_studies/lrl/neg/$file"
-  "$LRL" run "$f" < /dev/null > "$LOGS/$file.log" 2>&1; ec=$?
+  "$LRL" check "$f" < /dev/null > "$LOGS/$file.log" 2>&1; ec=$?
   strip < "$LOGS/$file.log" > "$LOGS/$file.txt"
   e=$(first_error "$LOGS/$file.txt")
   ocode=$(echo "$e" | cut -f1)
@@ -177,7 +177,7 @@ fix_variant() { # <file> <out>
 }
 {
   echo
-  echo "## Corrected copies of the negative variants (fault removed), \`lrl run <copy>\`"
+  echo "## Corrected copies of the negative variants (fault removed), \`lrl check <copy>\`"
   echo
   echo "| File | Correction | Changed lines | CLI exit | Errors |"
   echo "|---|---|---|---|---|"
@@ -194,7 +194,7 @@ echo "$FIXES" | while IFS='|' read -r file what; do
   fixed="$BUILD/fixed_$file"
   fix_variant "case_studies/lrl/neg/$file" "$fixed"
   nchanged=$(diff "case_studies/lrl/neg/$file" "$fixed" | grep -c '^>')
-  "$LRL" run "$fixed" < /dev/null > "$LOGS/fixed_$file.log" 2>&1; ec=$?
+  "$LRL" check "$fixed" < /dev/null > "$LOGS/fixed_$file.log" 2>&1; ec=$?
   nerr=$(strip < "$LOGS/fixed_$file.log" | grep -c -E '^Error')
   echo "| \`$file\` | $what | $nchanged | $ec | $nerr |" >> "$OUT"
 done

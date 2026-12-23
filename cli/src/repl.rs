@@ -8,7 +8,6 @@ use rustyline::error::ReadlineError;
 use rustyline::DefaultEditor;
 use std::fs;
 use std::io::{self, BufRead, Write};
-use std::path::Path;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum ReplLineAction {
@@ -73,56 +72,21 @@ pub fn start(
     } else {
         frontend::macro_expander::MacroBoundaryPolicy::Deny
     };
-    expander.set_macro_boundary_policy(user_policy);
     let mut last_defined: Option<String> = None;
-
     let mut panic_free = panic_free;
-    let mut prelude_modules = Vec::new();
-    let mut loaded_any_prelude = false;
-    let allow_reserved = env.allows_reserved_primitives();
-    env.set_allow_reserved_primitives(true);
-    for prelude_path in compiler::prelude_stack_for_backend(compiler::BackendMode::Dynamic) {
-        if !Path::new(prelude_path).exists() {
-            continue;
-        }
-        loaded_any_prelude = true;
-        println!("Loading prelude layer from {}...", prelude_path);
-        let prelude_module = driver::module_id_for_source(prelude_path);
-        expander.set_macro_boundary_policy(frontend::macro_expander::MacroBoundaryPolicy::Deny);
-        crate::set_prelude_macro_boundary_allowlist(&mut expander, &prelude_module);
-        let _ = run_file(
-            prelude_path,
-            &mut env,
-            &mut expander,
-            RunFileOptions {
-                verbose: false,
-                panic_free,
-                require_axiom_tags: false,
-                allow_axioms: true,
-                prelude_frozen: false,
-                allow_redefine: false,
-            },
-        );
-        expander.clear_macro_boundary_allowlist();
-        prelude_modules.push(prelude_module);
+    if compiler::load_prelude(
+        &mut env,
+        &mut expander,
+        compiler::BackendMode::Dynamic,
+        panic_free,
+        None,
+    )
+    .is_err()
+    {
+        return;
     }
-    env.set_allow_reserved_primitives(allow_reserved);
     expander.set_macro_boundary_policy(user_policy);
-    if loaded_any_prelude {
-        if let Err(err) = env.init_marker_registry() {
-            println!("Failed to initialize marker registry: {}", err);
-            return;
-        }
-        expander.set_default_imports(prelude_modules);
-        expander.enter_module("repl");
-    } else {
-        println!(
-            "Warning: prelude stack not found ({}, {})",
-            compiler::PRELUDE_API_PATH,
-            compiler::PRELUDE_IMPL_DYNAMIC_PATH
-        );
-    }
-
+    expander.enter_module("repl");
     env.set_allow_redefinition(allow_redefine);
 
     println!("LeanRustLisp REPL v0.1.0");

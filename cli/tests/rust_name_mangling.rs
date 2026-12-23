@@ -1,7 +1,7 @@
 //! User identifiers that collide with Rust names must not break the generated Rust code.
 //!
-//! Both backends name generated Rust items after LRL definitions, inductive types and
-//! constructors (`mir::codegen::sanitize_name`). A user name that is a Rust keyword (`crate`,
+//! Both backends sanitize definition names. Typed constructor helpers use a separate
+//! namespace and dynamic constructors are inlined. A user name that is a Rust keyword (`crate`,
 //! `self`, `box`, ...), a primitive type (`u64`, `bool`, `usize`), a standard name the
 //! generated code uses unqualified (`Box`, `Rc`, `String`, `Clone`, `Fn`, `Some`, `Ok`), or a
 //! name of the generated runtime (`LrlCallable`, `runtime_index`, `rec_Nat_entry_0`,
@@ -130,6 +130,18 @@ const MODULE_QUALIFIED_INDUCTIVE: &str = r#"
 (def area (pi s Shape Nat) (lam s Shape (match s Nat (case (circle r) (add r (add r r))) (case (square x) (add x x)))))
 (def main Nat (area (circle 2)))
 "#;
+
+#[test]
+fn a_definition_can_share_a_constructor_name() {
+    // The prelude's Result.ok is already resolved when the definition is introduced.
+    let source = r#"
+(def initial (Result Bool Nat) (ok 7))
+(def ok Nat 42)
+(def main Nat (result_unwrap_or Bool Nat 0 initial))
+"#;
+    assert_result("constructor_dynamic", source, "dynamic", "Result: Nat(7)");
+    assert_result("constructor_typed", source, "typed", "Result: 7");
+}
 
 #[test]
 fn colliding_user_names_compile_with_the_typed_backend() {

@@ -2,10 +2,11 @@
 
 ## Architecture
 
-Prelude loading is now layered:
+The CLI embeds these layers in order when it is built. Logical filenames identify modules and diagnostics regardless of the working directory.
 
 1. `stdlib/prelude_api.lrl` (shared public contract)
-2. backend platform layer
+2. shared `stdlib/std/core` and `stdlib/std/data` modules
+3. backend platform layer
    - dynamic: `stdlib/prelude_impl_dynamic.lrl`
    - typed/auto: `stdlib/prelude_impl_typed.lrl`
 
@@ -30,7 +31,8 @@ The following names are guaranteed by `prelude_api.lrl`:
   - `Eq`, `refl`
 - Core functions:
   - `add`, `append`, `not`, `if_nat`, `and`, `or`
-  - `print_nat`, `print_bool`
+  - `print_nat`, `print_bool`, `print_float`, `print_text`, `print`
+  - `read_file`, `write_file`
 
 `append` is executable in the shared API prelude. Current signature is Nat-list focused:
 `append : List Nat -> List Nat -> List Nat`.
@@ -40,6 +42,14 @@ It is defined once in `prelude_api.lrl` and must not be redefined in backend imp
   - `VecDyn`, `Slice`, `Array`
   - `index_vec_dyn`, `index_slice`, `index_array`
   - `RefCell`, `Mutex`, `Atomic`
+
+## Runtime primitives
+
+The float operators `+f`, `-f`, `*f`, `/f`, printing and file operations are opaque. Definitional equality and interactive evaluation leave these calls intact. Both native emitters supply their implementations. Reading a file requires UTF-8. A failed read or write reports the operation and path to stderr and exits with status 1. An empty file is a successful read.
+
+Opaque declarations prevent proofs from using placeholder equations. They do not model changing external state. In particular, two syntactically identical reads are still the same logical term. See the [design notes](../dev/language-design.md) for the effect boundary.
+
+References currently hold snapshots. Both native runtimes report an error and exit with status 1 if execution reaches an unsupported `RefCell` borrow check or mutex lock.
 
 ## `Comp` Lives in `(sort 2)`
 

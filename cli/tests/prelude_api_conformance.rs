@@ -80,6 +80,26 @@ fn load_prelude_stack(paths: &[&str]) -> Env {
 }
 
 fn assert_api_surface(env: &Env) {
+    // Neither backend's placeholder bodies are equations in the logic.
+    for name in [
+        "+f",
+        "-f",
+        "*f",
+        "/f",
+        "print_nat",
+        "print_bool",
+        "print_float",
+        "print_text",
+        "print",
+        "read_file",
+        "write_file",
+    ] {
+        let def = env
+            .get_definition(name)
+            .unwrap_or_else(|| panic!("missing runtime operation {name}"));
+        assert_eq!(def.transparency, kernel::ast::Transparency::None, "{name}");
+    }
+
     for name in [
         "Nat", "Int", "Float", "Bool", "False", "List", "VecDyn", "Slice", "Array", "RefCell",
         "Mutex", "Atomic", "Comp", "Eq", "Text", "Option", "Result", "Pair",

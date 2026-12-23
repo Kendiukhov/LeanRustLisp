@@ -6,7 +6,7 @@
 # Env:    LRL        path of the LRL CLI binary (default: build it with `cargo build -p cli` and
 #                    use ${CARGO_TARGET_DIR:-<repo>/target}/debug/cli)
 #         CS_BUILD_DIR  directory for compiled binaries and logs (default: a fresh mktemp dir).
-# The CLI is run from the repository root (it finds stdlib/ relative to the current directory).
+# Run from the repository root to resolve the case-study paths.
 # The typed backend writes its generated Rust into the repository's build/ (gitignored).
 # Compatible with the macOS system bash (3.2).
 
@@ -61,12 +61,12 @@ SHA=$(shasum -a 256 "$LRL" | cut -c1-16)
 } > "$OUT"
 
 P=case_studies/lrl/protocol.lrl
-# run (default dynamic backend: kernel + MIR checks, evaluates top-level expressions only)
-"$LRL" run "$P" > "$LOGS/run_dyn.log" 2>&1; ec=$?
+# Validate declarations without executing the program.
+"$LRL" check "$P" > "$LOGS/run_dyn.log" 2>&1; ec=$?
 strip < "$LOGS/run_dyn.log" > "$LOGS/run_dyn.txt"
 e=$(first_error "$LOGS/run_dyn.txt")
 [ -n "$e" ] && e=$(echo "$e" | tr '\t' ' ' | esc)
-echo "| \`lrl run $P\` | $ec | ${e:-no error, no output (\`run\` without \`--backend typed\` does not execute \`main\`)} |" >> "$OUT"
+echo "| \`lrl check $P\` | $ec | ${e:-no error, no output} |" >> "$OUT"
 
 # run --backend typed
 "$LRL" run "$P" --backend typed > "$LOGS/run_typed.log" 2>&1; ec=$?
@@ -101,7 +101,7 @@ done
 
 {
   echo
-  echo "## Negative variants (\`case_studies/lrl/neg/\`), \`lrl run <file>\`"
+  echo "## Negative variants (\`case_studies/lrl/neg/\`), \`lrl check <file>\`"
   echo
   echo "| File | What is wrong | Expected | CLI exit | Observed code | Observed message | Macro labels | Match |"
   echo "|---|---|---|---|---|---|---|---|"
@@ -109,7 +109,7 @@ done
 while IFS='|' read -r file code frag what; do
   [ -z "$file" ] && continue
   f="case_studies/lrl/neg/$file"
-  "$LRL" run "$f" < /dev/null > "$LOGS/$file.log" 2>&1; ec=$?
+  "$LRL" check "$f" < /dev/null > "$LOGS/$file.log" 2>&1; ec=$?
   strip < "$LOGS/$file.log" > "$LOGS/$file.txt"
   e=$(first_error "$LOGS/$file.txt")
   ocode=$(echo "$e" | cut -f1)
@@ -157,7 +157,7 @@ fix_variant() { # <file> <out>
 }
 {
   echo
-  echo "## Corrected copies of the negative variants (fault removed), \`lrl run <copy>\`"
+  echo "## Corrected copies of the negative variants (fault removed), \`lrl check <copy>\`"
   echo
   echo "| File | Correction | Changed lines | CLI exit | Errors |"
   echo "|---|---|---|---|---|"
@@ -167,7 +167,7 @@ while IFS='|' read -r file what; do
   fixed="$BUILD/fixed_$file"
   fix_variant "case_studies/lrl/neg/$file" "$fixed"
   nchanged=$(diff "case_studies/lrl/neg/$file" "$fixed" | grep -c '^>')
-  "$LRL" run "$fixed" < /dev/null > "$LOGS/fixed_$file.log" 2>&1; ec=$?
+  "$LRL" check "$fixed" < /dev/null > "$LOGS/fixed_$file.log" 2>&1; ec=$?
   nerr=$(strip < "$LOGS/fixed_$file.log" | grep -c -E '^Error')
   echo "| \`$file\` | $what | $nchanged | $ec | $nerr |" >> "$OUT"
 done <<'EOF'
@@ -188,13 +188,13 @@ EOF
   echo
   echo "## Not enforced (\`case_studies/lrl/limits/\`): accepted programs"
   echo
-  echo "| File | \`lrl run\` exit | \`compile --backend dynamic\` exit | Binary output |"
+  echo "| File | \`lrl check\` exit | \`compile --backend dynamic\` exit | Binary output |"
   echo "|---|---|---|---|"
 } >> "$OUT"
 for f in case_studies/lrl/limits/protocol_*.lrl; do
   case "$(basename "$f")" in ._*) continue ;; esac
   b=$(basename "$f" .lrl)
-  "$LRL" run "$f" > "$LOGS/$b.run.log" 2>&1; ec=$?
+  "$LRL" check "$f" > "$LOGS/$b.run.log" 2>&1; ec=$?
   bin="$BUILD/$b"
   rm -f "$bin"
   "$LRL" compile "$f" --backend dynamic -o "$bin" > "$LOGS/$b.compile.log" 2>&1; cec=$?

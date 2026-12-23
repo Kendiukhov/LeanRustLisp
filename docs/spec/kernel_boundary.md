@@ -21,7 +21,8 @@ The kernel is the minimal set of components that must be correct for the system 
         the domain of an arrow at any depth, and none in the arguments of a constructor's result
         type; `let`s are expanded first), no nested occurrences, no Prop fields in data types
         (`core_calculus.md` §4). A rejected declaration leaves nothing in the environment.
-    *   Enforces termination (structural/well-founded) for total definitions: a recursive call
+    *   Rejects recursive `WellFounded` definitions until the checker can verify evidence of descent.
+        For structural recursion in total definitions, a recursive call
         must supply the decreasing argument (a partial application that omits it is rejected),
         that argument must be structurally smaller, and a field of a recursor is smaller only
         when the recursor's major premise is the decreasing argument or already smaller — an

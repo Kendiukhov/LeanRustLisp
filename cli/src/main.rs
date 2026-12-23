@@ -89,6 +89,8 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = compiler::BackendMode::Dynamic)]
         backend: compiler::BackendMode,
     },
+    /// Check a source file without evaluation or native code generation
+    Check { file: String },
     /// Run Rust test suite from current workspace directory
     Test,
     /// Remove package manager build cache artifacts
@@ -165,7 +167,23 @@ fn run_cli() {
         std::process::exit(2);
     }
 
+    let compile_options = |backend| compiler::CompileOptions {
+        trace_macros: cli.trace_macros,
+        panic_free: cli.panic_free,
+        require_axiom_tags: cli.require_axiom_tags,
+        macro_boundary_warn: cli.macro_boundary_warn,
+        allow_redefine: cli.allow_redefine,
+        allow_axioms: cli.allow_axioms,
+        backend,
+    };
+
     match &cli.command {
+        Some(Commands::Check { file }) => {
+            if compiler::check_file(file, compile_options(compiler::BackendMode::Dynamic)).is_err()
+            {
+                std::process::exit(1);
+            }
+        }
         Some(Commands::New { name, path }) => {
             let cwd = std::env::current_dir().expect("failed to get current directory");
             let explicit_path = path.as_ref().map(PathBuf::from);
@@ -208,27 +226,12 @@ fn run_cli() {
         }
         Some(Commands::Run { target, backend }) => {
             let cwd = std::env::current_dir().expect("failed to get current directory");
-            let run_compile_options = compiler::CompileOptions {
-                trace_macros: cli.trace_macros,
-                panic_free: cli.panic_free,
-                require_axiom_tags: cli.require_axiom_tags,
-                macro_boundary_warn: cli.macro_boundary_warn,
-                allow_redefine: cli.allow_redefine,
-                allow_axioms: cli.allow_axioms,
-                backend: *backend,
-            };
+            let run_compile_options = compile_options(*backend);
             let result = match target {
                 // A file target (not a directory: `run app` inside a workspace names the package
                 // `app`, whose directory also exists).
                 Some(value) if value.ends_with(".lrl") || Path::new(value).is_file() => {
-                    if *backend == compiler::BackendMode::Dynamic {
-                        package_manager::run_workspace_file(Path::new(value), run_compile_options)
-                    } else {
-                        package_manager::run_workspace_file_codegen(
-                            Path::new(value),
-                            run_compile_options,
-                        )
-                    }
+                    package_manager::run_workspace_file(Path::new(value), run_compile_options)
                 }
                 Some(_) if *backend != compiler::BackendMode::Dynamic => Err(anyhow::anyhow!(
                     "run --backend {} is currently only supported for direct .lrl file targets",
@@ -265,15 +268,7 @@ fn run_cli() {
             output,
             backend,
         }) => {
-            let options = compiler::CompileOptions {
-                trace_macros: cli.trace_macros,
-                panic_free: cli.panic_free,
-                require_axiom_tags: cli.require_axiom_tags,
-                macro_boundary_warn: cli.macro_boundary_warn,
-                allow_redefine: cli.allow_redefine,
-                allow_axioms: cli.allow_axioms,
-                backend: *backend,
-            };
+            let options = compile_options(*backend);
             // Diagnostics are printed by the compiler; a failed compilation (rejected
             // program, backend refusal, rustc failure) only needs the exit status.
             if compiler::compile_file(file, output.clone(), options).is_err() {
@@ -281,29 +276,13 @@ fn run_cli() {
             }
         }
         Some(Commands::CompileTyped { file, output }) => {
-            let options = compiler::CompileOptions {
-                trace_macros: cli.trace_macros,
-                panic_free: cli.panic_free,
-                require_axiom_tags: cli.require_axiom_tags,
-                macro_boundary_warn: cli.macro_boundary_warn,
-                allow_redefine: cli.allow_redefine,
-                allow_axioms: cli.allow_axioms,
-                backend: compiler::BackendMode::Typed,
-            };
+            let options = compile_options(compiler::BackendMode::Typed);
             if compiler::compile_file(file, output.clone(), options).is_err() {
                 std::process::exit(1);
             }
         }
         Some(Commands::CompileMir { file, backend }) => {
-            let options = compiler::CompileOptions {
-                trace_macros: cli.trace_macros,
-                panic_free: cli.panic_free,
-                require_axiom_tags: cli.require_axiom_tags,
-                macro_boundary_warn: cli.macro_boundary_warn,
-                allow_redefine: cli.allow_redefine,
-                allow_axioms: cli.allow_axioms,
-                backend: *backend,
-            };
+            let options = compile_options(*backend);
             if compiler::compile_file_to_mir(file, options).is_err() {
                 std::process::exit(1);
             }
@@ -333,46 +312,16 @@ fn run_cli() {
                 } else {
                     MacroBoundaryPolicy::Deny
                 };
-                expander.set_macro_boundary_policy(user_policy);
-
-                // Legacy file mode: same pipeline as `run` (dynamic). Exits with status 1 if
-                // any prelude layer or any top-level form of the file was rejected.
-                let mut failed = false;
-                let mut prelude_modules = Vec::new();
-                let allow_reserved = env.allows_reserved_primitives();
-                env.set_allow_reserved_primitives(true);
-                for prelude_path in
-                    compiler::prelude_stack_for_backend(compiler::BackendMode::Dynamic)
+                if compiler::load_prelude(
+                    &mut env,
+                    &mut expander,
+                    compiler::BackendMode::Dynamic,
+                    cli.panic_free,
+                    None,
+                )
+                .is_err()
                 {
-                    if !Path::new(prelude_path).exists() {
-                        continue;
-                    }
-                    let prelude_module = driver::module_id_for_source(prelude_path);
-                    expander.set_macro_boundary_policy(MacroBoundaryPolicy::Deny);
-                    cli::set_prelude_macro_boundary_allowlist(&mut expander, &prelude_module);
-                    if !prelude_modules.is_empty() {
-                        expander.set_default_imports(prelude_modules.clone());
-                    }
-                    let prelude_report = repl::run_file(
-                        prelude_path,
-                        &mut env,
-                        &mut expander,
-                        repl::RunFileOptions {
-                            verbose: false,
-                            panic_free: cli.panic_free,
-                            require_axiom_tags: false,
-                            allow_axioms: true,
-                            prelude_frozen: false,
-                            allow_redefine: false,
-                        },
-                    );
-                    failed |= !prelude_report.succeeded();
-                    expander.clear_macro_boundary_allowlist();
-                    prelude_modules.push(prelude_module);
-                }
-                env.set_allow_reserved_primitives(allow_reserved);
-                if !prelude_modules.is_empty() {
-                    expander.set_default_imports(prelude_modules);
+                    std::process::exit(1);
                 }
                 expander.set_macro_boundary_policy(user_policy);
 
@@ -390,8 +339,7 @@ fn run_cli() {
                         allow_redefine: cli.allow_redefine,
                     },
                 );
-                failed |= !report.succeeded();
-                if failed {
+                if !report.succeeded() {
                     std::process::exit(1);
                 }
                 return;
@@ -418,23 +366,18 @@ fn print_expansion_output(path: &str, mode: ExpandMode, macro_boundary_warn: boo
     expander.set_macro_boundary_policy(user_policy);
     let mut prelude_modules = Vec::new();
     for prelude_path in compiler::prelude_stack_for_backend(compiler::BackendMode::Dynamic) {
-        if !Path::new(prelude_path).exists() {
-            continue;
+        let Ok((filename, content)) = compiler::bundled_layer(prelude_path) else {
+            std::process::exit(1);
+        };
+        let prelude_module = driver::module_id_for_source(filename);
+        expander.enter_module(prelude_module.clone());
+        expander.set_macro_boundary_policy(MacroBoundaryPolicy::Deny);
+        cli::set_prelude_macro_boundary_allowlist(&mut expander, &prelude_module);
+        if let Err(err) = load_macros_from_source(&mut expander, content) {
+            eprintln!("{}", err);
         }
-        match fs::read_to_string(prelude_path) {
-            Ok(content) => {
-                let prelude_module = driver::module_id_for_source(prelude_path);
-                expander.enter_module(prelude_module.clone());
-                expander.set_macro_boundary_policy(MacroBoundaryPolicy::Deny);
-                cli::set_prelude_macro_boundary_allowlist(&mut expander, &prelude_module);
-                if let Err(err) = load_macros_from_source(&mut expander, &content) {
-                    eprintln!("{}", err);
-                }
-                expander.clear_macro_boundary_allowlist();
-                prelude_modules.push(prelude_module);
-            }
-            Err(e) => eprintln!("Error reading prelude {}: {:?}", prelude_path, e),
-        }
+        expander.clear_macro_boundary_allowlist();
+        prelude_modules.push(prelude_module);
     }
     expander.set_macro_boundary_policy(user_policy);
     if !prelude_modules.is_empty() {

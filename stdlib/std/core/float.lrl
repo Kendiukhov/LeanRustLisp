@@ -1,6 +1,7 @@
 ;; Shared stdlib Float helpers.
 ;; Float is represented as IEEE-754 binary16 bits carried in Nat.
-;; Arithmetic operator bodies are placeholders and are replaced by backend builtins.
+;; Both native backends implement arithmetic. Keep the placeholder bodies
+;; opaque so that conversion cannot use them as arithmetic equations.
 
 (def float_from_bits (pi bits Nat Float)
   (lam bits Nat
@@ -16,7 +17,7 @@
   )
 )
 
-(def +f (pi a Float (pi b Float Float))
+(def opaque +f (pi a Float (pi b Float Float))
   (lam a Float
     (lam b Float
       a
@@ -24,7 +25,7 @@
   )
 )
 
-(def -f (pi a Float (pi b Float Float))
+(def opaque -f (pi a Float (pi b Float Float))
   (lam a Float
     (lam b Float
       a
@@ -32,7 +33,7 @@
   )
 )
 
-(def *f (pi a Float (pi b Float Float))
+(def opaque *f (pi a Float (pi b Float Float))
   (lam a Float
     (lam b Float
       a
@@ -40,7 +41,7 @@
   )
 )
 
-(def /f (pi a Float (pi b Float Float))
+(def opaque /f (pi a Float (pi b Float Float))
   (lam a Float
     (lam b Float
       a

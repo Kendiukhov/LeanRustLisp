@@ -1714,6 +1714,63 @@ fn recursive_call_must_supply_the_decreasing_argument() {
     }
 }
 
+/// A family named `Acc` need not establish any decrease. Here `a : Acc FalseP FalseP FalseP`
+/// would turn `f : (X : Prop) -> Acc FalseP FalseP X -> FalseP` into a closed proof of FalseP.
+#[test]
+fn wellfounded_admission_rejects_circular_proofs_and_rolls_back() {
+    let mut env = env_with_false();
+    let acc = |x| apps(ind("Acc"), vec![false_p(), false_p(), x]);
+    env.add_inductive(decl(
+        "Acc",
+        pi(prop(), pi(prop(), pi(prop(), prop()))),
+        vec![("a", acc(false_p()))],
+    ))
+    .unwrap();
+    let info = kernel::WellFoundedInfo {
+        relation: "FalseP".into(),
+        decreasing_arg: 0,
+    };
+    let ty = pi(prop(), pi(acc(var(0)), false_p()));
+
+    // Even a saturated call under Acc.rec can reuse the original proof. The minor
+    // premise returns a function whose parameter h is supplied by the caller.
+    let motive_body = lam(
+        apps(ind("Acc"), vec![var(2), var(1), var(0)]),
+        pi(acc(var(1)), false_p()),
+    );
+    let motive = lam(prop(), lam(prop(), lam(prop(), motive_body)));
+    let minor = lam(acc(false_p()), apps(konst("f"), vec![false_p(), var(0)]));
+    let via_rec = apps(
+        Term::rec("Acc".into(), vec![Level::Zero]),
+        vec![motive, minor, false_p(), false_p(), var(1), var(0), var(0)],
+    );
+    for body in [
+        konst("f"),
+        Rc::new(Term::LetE(ty.clone(), konst("f"), var(0))),
+        lam(prop(), Term::app(konst("f"), var(0))),
+        lam(prop(), lam(acc(var(0)), via_rec)),
+    ] {
+        let mut def = Definition::wellfounded("f".into(), ty.clone(), body, info.clone());
+        def.wf_checked = true; // A client cannot certify its own termination check.
+        let admission = env.add_definition(def);
+        assert!(
+            matches!(admission, Err(TypeError::TerminationError { .. })),
+            "{admission:?}"
+        );
+        assert!(env.get_definition("f").is_none());
+    }
+
+    // The failed definition leaves its name available for a nonrecursive one.
+    env.add_definition(Definition::wellfounded(
+        "f".into(),
+        pi(prop(), pi(acc(var(0)), prop())),
+        lam(prop(), lam(acc(var(0)), var(1))),
+        info,
+    ))
+    .unwrap();
+    assert!(env.get_definition("f").unwrap().is_total());
+}
+
 // =============================================================================
 // K_repair round 2 (verifier-confirmed findings on conversion, definitions and fixpoints):
 // * T-Fix checks the body against the annotation lifted over the recursive binder;

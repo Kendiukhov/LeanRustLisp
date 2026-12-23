@@ -115,3 +115,146 @@ fn package_cli_new_command_scaffolds_manifest_and_source() {
         "new command should create src/main.lrl"
     );
 }
+
+#[test]
+fn file_runs_use_the_bundled_prelude_and_explicit_main() {
+    // No checkout or stdlib in the working directory. Appending a helper or a
+    // type declaration must not change the entry point, even inside a module.
+    let root = unique_temp_dir("portable_run");
+    let source = r#"
+        (module Demo)
+        (def Library.main Nat 3)
+        (def entry Nat 4)
+        (def main Text (print "Hi"))
+        (def helper Nat 7)
+        (inductive Tail (sort 1) (ctor tail Tail))
+    "#;
+    fs::write(root.join("demo.lrl"), source).unwrap();
+    for args in [
+        &["run", "demo.lrl"][..],
+        &["run", "demo.lrl", "--backend", "typed"],
+    ] {
+        let run = run_cli(&root, args);
+        assert_success(&run, "run main outside the checkout");
+        let text = String::from_utf8_lossy(&run.stdout);
+        assert_eq!(text.lines().collect::<Vec<_>>(), ["Hi", "Result: Hi"]);
+        assert!(run.stderr.is_empty(), "unexpected build noise during run");
+    }
+
+    let checked = run_cli(&root, &["check", "demo.lrl"]);
+    assert_success(&checked, "check without execution");
+    assert!(!String::from_utf8_lossy(&checked.stdout)
+        .lines()
+        .any(|line| line == "Hi"));
+    fs::write(root.join("demo.lrl"), "(def main Nat false)").unwrap();
+    assert!(!run_cli(&root, &["check", "demo.lrl"]).status.success());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn runtime_operations_do_not_prove_placeholder_equations() {
+    let root = unique_temp_dir("primitive_reduction");
+    // Run in the workspace so this test isolates definitional equality from
+    // the separate issue of finding the prelude outside the checkout.
+    let file = root.join("laws.lrl");
+    fs::write(
+        &file,
+        r#"
+        (def float_law (pi a Float (pi b Float (Eq Float (+f a b) a)))
+          (lam a Float (lam b Float (refl Float a))))
+        (def file_law (pi p Text (Eq Text (read_file p) p))
+          (lam p Text (refl Text p)))
+        (def print_law (pi n Nat (Eq Nat (print_nat n) n))
+          (lam n Nat (refl Nat n)))
+    "#,
+    )
+    .unwrap();
+    let output = run_cli(&workspace_root(), &["run", file.to_str().unwrap()]);
+    let diagnostics = String::from_utf8_lossy(&output.stdout);
+    assert!(!output.status.success(), "accepted placeholder equations");
+    for name in ["float_law", "file_law", "print_law"] {
+        assert!(
+            diagnostics
+                .lines()
+                .any(|line| line.contains("F0214") && line.contains(name)),
+            "expected a type mismatch for {name}: {diagnostics}"
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn interactive_display_does_not_evaluate_runtime_placeholders() {
+    let root = unique_temp_dir("opaque_display");
+    fs::write(root.join("display.lrl"), "(read_file \"x\")").unwrap();
+    let display = run_cli(&root, &["display.lrl"]);
+    assert_success(&display, "display opaque call");
+    let stdout = String::from_utf8_lossy(&display.stdout);
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.starts_with("Eval:") && line.contains("read_file")),
+        "the file name must not be shown as the file contents: {stdout}"
+    );
+    let checked = run_cli(&root, &["check", "display.lrl"]);
+    assert_success(&checked, "check top-level expression");
+    assert!(!String::from_utf8_lossy(&checked.stdout).contains("Eval:"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn legacy_entry_and_declaration_only_files_still_work() {
+    let root = unique_temp_dir("legacy_entry");
+    let file = root.join("legacy.lrl");
+    fs::write(&file, "(def entry Nat 42) (def helper Nat 7)").unwrap();
+    let run = run_cli(&root, &["run", "legacy.lrl"]);
+    assert_success(&run, "legacy entry");
+    assert!(String::from_utf8_lossy(&run.stdout).contains("Result: Nat(42)"));
+
+    fs::write(
+        &file,
+        "(def helper Nat 42) (inductive Tail (sort 1) (ctor tail Tail))",
+    )
+    .unwrap();
+    let declarations = run_cli(&root, &["run", "legacy.lrl"]);
+    assert_success(&declarations, "declaration-only file");
+    assert!(!String::from_utf8_lossy(&declarations.stdout).contains("Result:"));
+    let compiled = run_cli(
+        &root,
+        &[
+            "compile",
+            "legacy.lrl",
+            "--backend",
+            "typed",
+            "-o",
+            "fallback",
+        ],
+    );
+    assert_success(&compiled, "last ordinary definition fallback");
+    let binary = Command::new(root.join("fallback")).output().unwrap();
+    assert_success(&binary, "fallback program");
+    assert_eq!(String::from_utf8_lossy(&binary.stdout).trim(), "Result: 42");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn bundled_layers_do_not_shadow_project_macro_imports() {
+    let root = unique_temp_dir("bundled_module_ids");
+    fs::create_dir(root.join("stdlib")).unwrap();
+    fs::write(
+        root.join("stdlib/prelude_api.lrl"),
+        "(defmacro project-constant (name) (def name Nat 42))",
+    )
+    .unwrap();
+    fs::write(
+        root.join("main.lrl"),
+        r#"(import-macros "stdlib/prelude_api.lrl") (project-constant value) (def main Nat value)"#,
+    )
+    .unwrap();
+    let checked = run_cli(&root, &["check", "main.lrl"]);
+    assert_success(
+        &checked,
+        "import project macros with the same path as an embedded layer",
+    );
+    fs::remove_dir_all(root).unwrap();
+}

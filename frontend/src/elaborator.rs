@@ -1,3 +1,4 @@
+use crate::desugar::source_binder_name;
 use crate::surface::{Span, SurfaceTerm, SurfaceTermKind};
 use kernel::ast::{DefId, FunctionKind, Level, MarkerId, Term, TypeMarker};
 use kernel::checker::{
@@ -277,20 +278,6 @@ fn usage_mode_for_kind(kind: FunctionKind) -> UsageMode {
     }
 }
 
-/// `name` without the `_g<N>` suffix that the desugarer adds to binders (`m_g4` -> `m`).
-fn strip_gensym_suffix(name: &str) -> &str {
-    match name.rfind("_g") {
-        Some(pos)
-            if pos > 0
-                && name.len() > pos + 2
-                && name[pos + 2..].chars().all(|c| c.is_ascii_digit()) =>
-        {
-            &name[..pos]
-        }
-        _ => name,
-    }
-}
-
 fn implicit_binder_label(name: &Option<String>, index: usize) -> String {
     match name {
         Some(name) => format!("variable '{}'", name),
@@ -323,18 +310,6 @@ fn usage_mode_label(mode: UsageMode) -> &'static str {
         UsageMode::MutBorrow => "mutable borrow",
         UsageMode::Consuming => "consuming",
     }
-}
-
-/// The source name of a binder: desugaring renames every binder `x` to `x_g<N>` (hygiene),
-/// so one such suffix is removed.
-fn source_binder_name(name: &str) -> &str {
-    if let Some(pos) = name.rfind("_g") {
-        let digits = &name[pos + 2..];
-        if pos > 0 && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
-            return &name[..pos];
-        }
-    }
-    name
 }
 
 fn implicit_noncopy_at(implicit_noncopy: &[bool], idx: usize) -> bool {
@@ -2107,11 +2082,17 @@ impl<'a> Elaborator<'a> {
 
                 self.locals.push((name.clone(), ty_elab.clone()));
                 let (body_elab, body_ty) = self.infer(*body)?;
+                // Solved implicit arguments may refer to this local. Expose
+                // them while their solutions still have the right context.
+                let body_ty = self.zonk_with_ctx(&body_ty, self.locals.len());
                 self.locals.pop();
 
+                // T-Let removes the binder from the result type, substituting
+                // its value and lowering references to the surrounding context.
+                let result_ty = body_ty.subst(0, &val_elab);
                 let let_term = Rc::new(Term::LetE(ty_elab, val_elab, body_elab));
                 self.record_binder_name(&let_term, &name);
-                Ok((let_term, body_ty))
+                Ok((let_term, result_ty))
             }
             SurfaceTermKind::Hole => {
                 let meta_id = self.meta_counter;
@@ -2326,7 +2307,7 @@ impl<'a> Elaborator<'a> {
                     && *expected_info == kernel::ast::BinderInfo::Implicit
                 {
                     // Insert implicit lambda
-                    let implicit_name = format!("_imp_{}", self.locals.len());
+                    let implicit_name = format!("_imp_[{}]", self.locals.len());
                     self.locals.push((implicit_name, expected_arg_ty.clone()));
                     // Recursively check the SAME term against the body type
                     // We reconstruct the Lam term because we don't have ownership of the original text separate from destructuring
@@ -2732,7 +2713,7 @@ impl<'a> Elaborator<'a> {
                                     ctor: ctor.name.clone(),
                                     bound: bindings.len(),
                                     fields,
-                                    name: strip_gensym_suffix(&name).to_string(),
+                                    name: source_binder_name(&name).to_string(),
                                     span: var_span,
                                 }
                             }
@@ -2898,7 +2879,7 @@ impl<'a> Elaborator<'a> {
         let padded_bindings: Vec<String> = if bindings.len() < explicit_arg_count {
             let mut b = bindings.to_vec();
             for i in bindings.len()..explicit_arg_count {
-                b.push(format!("_arg{}", i));
+                b.push(format!("_arg[{i}]"));
             }
             b
         } else {
@@ -2912,11 +2893,11 @@ impl<'a> Elaborator<'a> {
                 let n = padded_bindings
                     .get(binding_idx)
                     .cloned()
-                    .unwrap_or_else(|| format!("_explicit{}", i));
+                    .unwrap_or_else(|| format!("_explicit[{i}]"));
                 binding_idx += 1;
                 n
             } else {
-                format!("_implicit{}", i)
+                format!("_implicit[{i}]")
             };
             self.locals.push((name.clone(), arg_ty.clone()));
             binder_names.push(name);
@@ -3572,17 +3553,16 @@ struct CoreTermPrettyPrinter<'a> {
 
 impl<'a> CoreTermPrettyPrinter<'a> {
     fn new(env: &'a Env, locals: &[(String, Rc<Term>)]) -> Self {
-        let mut context = Vec::with_capacity(locals.len());
-        let mut used_names = HashSet::new();
-        for (name, _) in locals {
-            context.push(name.clone());
-            used_names.insert(name.clone());
-        }
-        Self {
+        let mut printer = Self {
             env,
-            context,
-            used_names,
+            context: Vec::with_capacity(locals.len()),
+            used_names: HashSet::new(),
+        };
+        for (name, _) in locals {
+            let display_name = printer.fresh_name(source_binder_name(name));
+            printer.context.push(display_name);
         }
+        printer
     }
 
     fn pretty_term(&mut self, term: &Rc<Term>) -> String {

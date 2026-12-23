@@ -159,8 +159,9 @@ output. The dynamic backend runs such programs (`cli/tests/review_regressions.rs
 `existential_package_runs_on_the_dynamic_backend`).
 
 ## Entry Point
-The program entry is the last top-level definition; the generated Rust `main` calls it and
-prints its value. A polymorphic entry (whose type starts with type binders) is a function value
+The compiler selects the source module's `main`, then `entry`, then the last definition with a body.
+An axiom or inductive declaration cannot displace it. The generated Rust `main` calls the
+selected definition and prints its value. A polymorphic entry (whose type starts with type binders) is a function value
 that is printed, never applied; its type parameters are instantiated with `()` (Rust cannot
 infer them, and used to fail with `E0283`).
 
@@ -228,8 +229,7 @@ For supported programs, emitted Rust must **not** include tag-check panics (e.g.
 - Stable symbol naming (sanitized names for Rust identifiers, see below).
 
 ## Rust Names of LRL Items
-Both backends name generated Rust items after LRL definitions, inductive types and constructors
-through one function, `mir::codegen::sanitize_name`:
+Both backends use `mir::codegen::sanitize_name` to translate source identifiers into Rust identifiers.
 - characters that cannot appear in a Rust identifier are escaped as `uXX_` (hexadecimal code
   point), e.g. `+` becomes `_u2B_` and `m.Shape` becomes `mu2E_Shape`;
 - `main` becomes `__lrl_main` (the generated Rust `fn main` calls it and prints its result);
@@ -242,6 +242,11 @@ through one function, `mir::codegen::sanitize_name`:
   `lrl_Box`, `crate` becomes `lrl_crate`);
 - a name that already starts with `lrl_` is prefixed as well, so two different identifiers
   never receive the same Rust name.
+
+The typed backend names free constructor functions `__lrl_ctor_<adt_id>_<variant_index>`.
+The dynamic backend emits constructor values inline. This keeps constructors distinct from
+same-named definitions, including a user definition named `ok` alongside the prelude's
+`Result` constructor. Rust enum variants retain their display names.
 
 The dynamic backend's recursor functions are named `rec_<sanitized name>_entry` /
 `rec_<sanitized name>_impl` (they used the raw inductive name, which is not a Rust identifier for

@@ -3,7 +3,7 @@
 
 Usage: check_against_cli.py --cli <path to the lrl/cli binary> --results <results dir> --out <json>
 
-For every file of the dynamic-prelude results, runs `<cli> run <file>` from the repository root
+For every file of the dynamic-prelude results, runs `<cli> check <file>` from the repository root
 (the whole file at once, exactly as a user would) and compares (a) the multiset of diagnostic
 codes on its `Error:` lines (`nocode` for an error without a code) with the multiset of error codes
 of the per-form replay recorded by stage_matrix, and (b) non-zero exit status with "the replay
@@ -23,7 +23,7 @@ ERROR_LINE = re.compile(r"^Error: (\[([A-Z]\d{3,4})\])?")
 
 def cli_codes(cli, root, rel, timeout):
     try:
-        proc = subprocess.run([cli, "run", rel], cwd=root, capture_output=True, text=True, timeout=timeout)
+        proc = subprocess.run([cli, "check", rel], cwd=root, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return rel, "timeout", []
     text = ANSI.sub("", proc.stdout + proc.stderr)

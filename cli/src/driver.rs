@@ -38,6 +38,10 @@ pub fn module_id_for_source(filename: &str) -> String {
     if filename == "repl" || filename == "<repl>" {
         return "repl".to_string();
     }
+    // An embedded layer must not claim the canonical path of a local macro file.
+    if filename.starts_with("<bundled:") && filename.ends_with('>') {
+        return filename.to_string();
+    }
     module_id_from_path(Path::new(filename))
 }
 
@@ -660,6 +664,8 @@ pub enum Artifact {
 /// The result of processing a chunk of code.
 /// Contains the list of successfully elaborated definitions (for backend use).
 pub struct ProcessingResult {
+    /// Source module used for resolving this file's own entry points.
+    pub declared_module: Option<String>,
     pub deployed_definitions: Vec<String>, // Names of definitions added
     pub evaluated_terms: Vec<(Rc<Term>, Rc<Term>)>, // (Type, Value) of evaluated expressions
     pub artifacts: Vec<Artifact>,
@@ -1156,7 +1162,7 @@ fn module_exists_in_env(env: &Env, module: &str) -> bool {
             .any(|name| name == module || name.starts_with(&prefix))
 }
 
-fn qualify_decl_name(current_module: Option<&str>, name: &str) -> String {
+pub(crate) fn qualify_decl_name(current_module: Option<&str>, name: &str) -> String {
     if name.contains('.') {
         return name.to_string();
     }
@@ -1305,6 +1311,7 @@ fn process_code_inner(
     };
 
     let mut processed = ProcessingResult {
+        declared_module: None,
         deployed_definitions: Vec::new(),
         evaluated_terms: Vec::new(),
         artifacts: Vec::new(),
@@ -2408,7 +2415,9 @@ fn process_code_inner(
                                 match kernel::nbe::normalize_for_display(
                                     &core_term,
                                     env,
-                                    Transparency::All,
+                                    // Display cannot execute native primitives. Respect
+                                    // opacity instead of evaluating their placeholder bodies.
+                                    Transparency::Reducible,
                                 ) {
                                     Ok(val_norm) => println!("Eval: {:?}", val_norm),
                                     Err(err) => {
@@ -2439,6 +2448,7 @@ fn process_code_inner(
         sort_artifacts(&mut processed.artifacts);
     }
 
+    processed.declared_module = resolution.current_module;
     expander.mark_module_loaded(&module_id);
     Ok(processed)
 }
@@ -2841,7 +2851,6 @@ fn classical_choice_type(false_name: &str) -> Rc<Term> {
     let body = Term::pi(not_not_p, Term::var(1), BinderInfo::Default);
     Term::pi(prop, body, BinderInfo::Default)
 }
-
 
 #[cfg(test)]
 mod tests {

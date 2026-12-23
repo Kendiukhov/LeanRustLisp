@@ -108,6 +108,7 @@ pub fn codegen_program(
         "allow(dead_code, unused_variables, unused_parens, unused_mut, unreachable_patterns, non_snake_case, non_camel_case_types)".to_string(),
     ));
     items.push(Item::Use("std::rc::Rc".to_string()));
+    items.push(Item::Raw(include_str!("native_runtime.rs").to_string()));
     items.extend(ctx.emit_callable_runtime_items());
     items.extend(ctx.emit_adts()?);
     items.extend(ctx.emit_index_runtime_impls()?);
@@ -740,6 +741,8 @@ where
     }
 }
 
+// Both reference kinds carry snapshots. This representation relies on LRL
+// values being immutable and cannot support writes through a reference.
 #[derive(Clone, Debug)]
 struct LrlRefShared<T> {
     value: T,
@@ -850,10 +853,6 @@ impl LrlOpaque {
 fn lrl_unshare<T: Clone>(value: Rc<T>) -> T {
     Rc::try_unwrap(value).unwrap_or_else(|shared| (*shared).clone())
 }
-
-fn runtime_refcell_borrow_check<T>(_value: T) {}
-
-fn runtime_mutex_lock<T>(_value: T) {}
 
 fn runtime_bounds_check<TContainer, TIndex>(_container: TContainer, _index: TIndex) {}
 
@@ -1131,16 +1130,13 @@ fn runtime_text_to_string(value: {text_ty}) -> String {{
 
 fn runtime_read_file_text(path: {text_ty}) -> {text_ty} {{
     let path_string = runtime_text_to_string(path);
-    match std::fs::read_to_string(&path_string) {{
-        Ok(content) => runtime_string_to_text(&content),
-        Err(_) => runtime_string_to_text(\"\"), 
-    }}
+    runtime_string_to_text(&runtime_read_utf8(&path_string))
 }}
 
 fn runtime_write_file_text(path: {text_ty}, contents: {text_ty}) -> {text_ty} {{
     let path_string = runtime_text_to_string(path);
     let content_string = runtime_text_to_string(contents.clone());
-    let _ = std::fs::write(&path_string, &content_string);
+    runtime_write_utf8(&path_string, &content_string);
     contents
 }}",
         );
@@ -1428,6 +1424,13 @@ fn runtime_float_to_string(value: {float_ty}) -> String {{
         }
     }
 
+    // Rust enum variants are scoped, but our curried constructor functions
+    // share a namespace with all user definitions. Use their MIR identities
+    // under the reserved __lrl prefix, keeping variant names for display.
+    fn ctor_function_name(ctor: &CtorId) -> String {
+        format!("__lrl_ctor_{}_{}", ctor.adt.id(), ctor.index)
+    }
+
     fn emit_ctors(&self) -> Result<Vec<Item>, TypedCodegenError> {
         let mut items = Vec::new();
         let mut names: Vec<_> = self.env.inductives.keys().cloned().collect();
@@ -1447,11 +1450,7 @@ fn runtime_float_to_string(value: {float_ty}) -> String {{
 
             for (idx, ctor) in decl.ctors.iter().enumerate() {
                 let ctor_id = CtorId::new(adt_id.clone(), idx);
-                let ctor_name = self
-                    .ctor_name_map
-                    .get(&ctor_id)
-                    .cloned()
-                    .unwrap_or_else(|| sanitize_name(&ctor.name));
+                let ctor_name = Self::ctor_function_name(&ctor_id);
                 let arity = self
                     .ids
                     .ctor_arity(&ctor_id)
@@ -3632,14 +3631,10 @@ fn runtime_float_to_string(value: {float_ty}) -> String {{
         closure_env: Option<&ClosureEnv>,
     ) -> Result<Stmt, TypedCodegenError> {
         let expr = match check {
-            RuntimeCheckKind::RefCellBorrow { local } => self.expr_call_path(
-                "runtime_refcell_borrow_check",
-                vec![self.place_expr(body, &Place::from(*local), AccessKind::Copy, closure_env)?],
-            ),
-            RuntimeCheckKind::MutexLock { local } => self.expr_call_path(
-                "runtime_mutex_lock",
-                vec![self.place_expr(body, &Place::from(*local), AccessKind::Copy, closure_env)?],
-            ),
+            RuntimeCheckKind::RefCellBorrow { .. } => {
+                self.expr_call_path("runtime_refcell_borrow_check", vec![])
+            }
+            RuntimeCheckKind::MutexLock { .. } => self.expr_call_path("runtime_mutex_lock", vec![]),
             RuntimeCheckKind::BoundsCheck { local, index } => self.expr_call_path(
                 "runtime_bounds_check",
                 vec![
@@ -3867,14 +3862,8 @@ fn runtime_float_to_string(value: {float_ty}) -> String {{
             Literal::OpaqueConst(reason) => {
                 Ok(self.expr_call_path("LrlOpaque::new", vec![self.expr_lit_str(reason)]))
             }
-            Literal::InductiveCtor(ctor, arity, _) => {
-                let ctor_name = self
-                    .ctor_name_map
-                    .get(ctor)
-                    .cloned()
-                    .unwrap_or_else(|| "ctor".to_string());
-                let _ = arity;
-                Ok(self.expr_call(self.expr_path(ctor_name), Vec::new()))
+            Literal::InductiveCtor(ctor, _, _) => {
+                Ok(self.expr_call_path(&Self::ctor_function_name(ctor), Vec::new()))
             }
             Literal::Closure(idx, captures) => {
                 let global_idx = body.closure_base + *idx;

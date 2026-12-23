@@ -376,6 +376,89 @@ fn contains_meta(term: &Rc<Term>) -> bool {
 }
 
 #[test]
+fn binder_hygiene_preserves_free_names_under_renaming() {
+    let mut env = env_with_nat();
+    let (name, ty, forty_two) = elaborate_def(&env, "(def x_g0 Nat 42)");
+    env.add_definition(Definition::total(name, ty, forty_two.clone()))
+        .expect("install global x_g0");
+    let evaluate = |source| {
+        let (_, _, value) = elaborate_def(&env, source);
+        whnf(&env, value, Transparency::All).expect("evaluate application")
+    };
+
+    // Both choices of the unused binder have the same meaning, including in a template.
+    let control = "(def main Nat ((lam y Nat x_g0) 7))";
+    assert_eq!(evaluate(control), forty_two);
+    for source in [
+        "(def main Nat ((lam x Nat x_g0) 7))",
+        "(defmacro wrap (body) (lam x Nat body)) (def main Nat ((wrap x_g0) 7))",
+        "(def main Nat (let x Nat 7 (let y Nat x x_g0)))",
+    ] {
+        assert_eq!(evaluate(source), forty_two, "{source}");
+    }
+
+    // Explicitly binding x_g0 must still shadow the global.
+    assert_eq!(
+        evaluate("(def main Nat (let x_g0 Nat 7 ((lam x Nat x_g0) 8)))"),
+        evaluate("(def main Nat 7)")
+    );
+}
+
+#[test]
+fn binder_hygiene_does_not_make_unbound_names_available() {
+    let env = env_with_nat();
+    for (source, free_name) in [
+        ("(def main Nat ((lam x Nat x_g0) 7))", "x_g0"),
+        (
+            "(defmacro wrap (body) (lam x Nat body)) (def main Nat ((wrap x_g0) 7))",
+            "x_g0",
+        ),
+        (
+            "(def main Nat (match 1 Nat (case (zero) 0) (case (succ) _arg0)))",
+            "_arg0",
+        ),
+        (
+            "(def f (pi {n Nat} (pi x Nat Nat)) (lam x Nat _imp_0))",
+            "_imp_0",
+        ),
+    ] {
+        let (_, ty, value) = parse_single_def(source);
+        let mut elab = Elaborator::new(&env);
+        let (ty, _) = elab.infer(ty).expect("elaborate declaration type");
+        let err = elab.check(value, &ty).expect_err(source);
+        assert!(matches!(err, ElabError::UnboundVariable(name, _) if name == free_name));
+    }
+}
+
+#[test]
+fn dependent_let_substitutes_the_value_and_lowers_outer_indices() {
+    let env = env_with_eq();
+    for source in [
+        "(def p (Eq Nat 1 1) (refl Nat 1))",
+        "(def p (Eq Nat 1 1) (let x Nat 1 (refl Nat x)))",
+        // The implicit n is solved to x while the let binder is in scope.
+        "(def p (Eq Nat 1 1)
+           (let x Nat 1 ((lam {n} Nat (lam y (Eq Nat n n) y)) (refl Nat x))))",
+        "(def p (pi n Nat (Eq Nat n n))
+           (lam n Nat (let x Nat n (let n Nat 1 (refl Nat x)))))",
+        "(def p (pi n Nat (Eq Nat 1 1))
+           (lam n Nat (let n Nat 1 (refl Nat n))))",
+    ] {
+        let (_, ty, proof) = elaborate_def(&env, source);
+        kernel::checker::check(&env, &kernel::checker::Context::new(), proof, ty)
+            .expect("frontend and kernel should agree on the proof type");
+    }
+
+    let (_, ty, proof) = parse_single_def("(def p (Eq Nat 1 1) (let x Nat 0 (refl Nat x)))");
+    let mut elab = Elaborator::new(&env);
+    let (ty, _) = elab.infer(ty).expect("elaborate equality");
+    assert!(matches!(
+        elab.check(proof, &ty),
+        Err(ElabError::UnificationError(..))
+    ));
+}
+
+#[test]
 fn elaboration_snapshot_identity() {
     let env = Env::new();
     let source = r#"

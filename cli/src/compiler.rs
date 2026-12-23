@@ -3,10 +3,9 @@ use frontend::macro_expander::Expander;
 use frontend::surface::Span;
 use kernel::ast::{marker_name, TypeMarker};
 use kernel::checker::Env;
-use mir::codegen::{codegen_body, codegen_constant, codegen_recursors, sanitize_name};
+use mir::codegen::{codegen_body, codegen_recursors, sanitize_name};
 use mir::errors::{MirSpan, MirSpanMap, SourceSpan};
 use mir::typed_codegen::{TypedBody, TypedProgram};
-use mir::Literal;
 
 use ariadne::{Color, Label, Report, ReportKind, Source};
 use std::fs;
@@ -67,19 +66,38 @@ impl std::fmt::Display for CompileFailure {
     }
 }
 
-pub const PRELUDE_API_PATH: &str = "stdlib/prelude_api.lrl";
-pub const PRELUDE_STD_CORE_NAT_PATH: &str = "stdlib/std/core/nat.lrl";
-pub const PRELUDE_STD_CORE_NAT_LITERALS_PATH: &str = "stdlib/std/core/nat_literals.lrl";
-pub const PRELUDE_STD_CORE_INT_PATH: &str = "stdlib/std/core/int.lrl";
-pub const PRELUDE_STD_CORE_FLOAT_PATH: &str = "stdlib/std/core/float.lrl";
-pub const PRELUDE_STD_CORE_BOOL_PATH: &str = "stdlib/std/core/bool.lrl";
-pub const PRELUDE_STD_DATA_LIST_PATH: &str = "stdlib/std/data/list.lrl";
-pub const PRELUDE_STD_DATA_OPTION_PATH: &str = "stdlib/std/data/option.lrl";
-pub const PRELUDE_STD_DATA_RESULT_PATH: &str = "stdlib/std/data/result.lrl";
-pub const PRELUDE_STD_DATA_PAIR_PATH: &str = "stdlib/std/data/pair.lrl";
-pub const PRELUDE_STD_CONTROL_COMP_PATH: &str = "stdlib/std/control/comp.lrl";
-pub const PRELUDE_IMPL_DYNAMIC_PATH: &str = "stdlib/prelude_impl_dynamic.lrl";
-pub const PRELUDE_IMPL_TYPED_PATH: &str = "stdlib/prelude_impl_typed.lrl";
+// Keep each logical filename next to its embedded source. The same names
+// identify macro modules and diagnostics, independent of the working directory.
+macro_rules! bundled_prelude {
+    ($($name:ident = $path:literal;)+) => {
+        $(pub const $name: &str = $path;)+
+        pub fn bundled_layer(path: &str) -> Result<(&'static str, &'static str), CompileFailure> {
+            match path {
+                $($name => Ok((concat!("<bundled:", $path, ">"), include_str!(concat!("../../", $path)))),)+
+                _ => {
+                    eprintln!("Unknown bundled prelude layer: {path}");
+                    Err(CompileFailure::Prelude)
+                }
+            }
+        }
+    };
+}
+
+bundled_prelude! {
+    PRELUDE_API_PATH = "stdlib/prelude_api.lrl";
+    PRELUDE_STD_CORE_NAT_PATH = "stdlib/std/core/nat.lrl";
+    PRELUDE_STD_CORE_NAT_LITERALS_PATH = "stdlib/std/core/nat_literals.lrl";
+    PRELUDE_STD_CORE_INT_PATH = "stdlib/std/core/int.lrl";
+    PRELUDE_STD_CORE_FLOAT_PATH = "stdlib/std/core/float.lrl";
+    PRELUDE_STD_CORE_BOOL_PATH = "stdlib/std/core/bool.lrl";
+    PRELUDE_STD_DATA_LIST_PATH = "stdlib/std/data/list.lrl";
+    PRELUDE_STD_DATA_OPTION_PATH = "stdlib/std/data/option.lrl";
+    PRELUDE_STD_DATA_RESULT_PATH = "stdlib/std/data/result.lrl";
+    PRELUDE_STD_DATA_PAIR_PATH = "stdlib/std/data/pair.lrl";
+    PRELUDE_STD_CONTROL_COMP_PATH = "stdlib/std/control/comp.lrl";
+    PRELUDE_IMPL_DYNAMIC_PATH = "stdlib/prelude_impl_dynamic.lrl";
+    PRELUDE_IMPL_TYPED_PATH = "stdlib/prelude_impl_typed.lrl";
+}
 
 const PRELUDE_DYNAMIC_STACK: &[&str] = &[
     PRELUDE_API_PATH,
@@ -275,12 +293,7 @@ pub fn compile_file(
     output_path: Option<String>,
     options: CompileOptions,
 ) -> Result<(), CompileFailure> {
-    compile_with_mir(
-        path,
-        output_path,
-        options,
-        prelude_stack_for_backend(options.backend),
-    )
+    process_file(path, FileAction::Compile(output_path), options, None).map(|_| ())
 }
 
 pub fn compile_file_with_prelude(
@@ -289,17 +302,18 @@ pub fn compile_file_with_prelude(
     options: CompileOptions,
     prelude_path: &str,
 ) -> Result<(), CompileFailure> {
-    compile_with_mir(path, output_path, options, &[prelude_path])
+    process_file(
+        path,
+        FileAction::Compile(output_path),
+        options,
+        Some(prelude_path),
+    )
+    .map(|_| ())
 }
 
 // Deprecated alias
 pub fn compile_file_to_mir(path: &str, options: CompileOptions) -> Result<(), CompileFailure> {
-    compile_with_mir(
-        path,
-        None,
-        options,
-        prelude_stack_for_backend(options.backend),
-    )
+    compile_file(path, None, options)
 }
 
 // Deprecated alias
@@ -308,39 +322,68 @@ pub fn compile_file_to_mir_with_output(
     output_path: Option<String>,
     options: CompileOptions,
 ) -> Result<(), CompileFailure> {
-    compile_with_mir(
-        path,
-        output_path,
-        options,
-        prelude_stack_for_backend(options.backend),
-    )
+    compile_file(path, output_path, options)
 }
 
-fn compile_with_mir(
-    path: &str,
-    output_path: Option<String>,
-    compile_options: CompileOptions,
-    prelude_paths: &[&str],
+pub fn check_file(path: &str, options: CompileOptions) -> Result<(), CompileFailure> {
+    process_file(path, FileAction::Check, options, None).map(|_| ())
+}
+
+pub(crate) enum FileAction {
+    Check,
+    Run(String),
+    Compile(Option<String>),
+}
+
+fn print_diagnostics(diagnostics: &DiagnosticCollector, filename: &str, content: &str) {
+    for diag in &diagnostics.diagnostics {
+        let kind = match diag.level {
+            Level::Error => ReportKind::Error,
+            Level::Warning => ReportKind::Warning,
+            Level::Info => ReportKind::Advice,
+        };
+
+        let mut builder = Report::build(kind, filename, diag.span.map(|s| s.start).unwrap_or(0))
+            .with_message(&diag.message_with_code());
+
+        if let Some(span) = diag.span {
+            let color = match diag.level {
+                Level::Error => Color::Red,
+                Level::Warning => Color::Yellow,
+                Level::Info => Color::Blue,
+            };
+            builder = builder.with_label(
+                Label::new((filename, span.start..span.end))
+                    .with_message(&diag.message_with_code())
+                    .with_color(color),
+            );
+        }
+
+        for (span, label) in &diag.labels {
+            builder = builder.with_label(
+                Label::new((filename, span.start..span.end))
+                    .with_message(label)
+                    .with_color(Color::Cyan),
+            );
+        }
+
+        let report = builder.finish();
+        if let Err(render_error) = report.print((filename, Source::from(content))) {
+            let mut stderr = io::stderr().lock();
+            write_diagnostic_fallback(&mut stderr, filename, diag, &render_error);
+        }
+    }
+}
+
+pub fn load_prelude(
+    env: &mut Env,
+    expander: &mut Expander,
+    backend: BackendMode,
+    panic_free: bool,
+    custom_prelude: Option<&str>,
 ) -> Result<(), CompileFailure> {
-    let mut env = Env::new();
-    let mut expander = Expander::new();
-    expander.trace_verbose = compile_options.trace_macros;
-    let user_policy = if compile_options.macro_boundary_warn {
-        frontend::macro_expander::MacroBoundaryPolicy::Warn
-    } else {
-        frontend::macro_expander::MacroBoundaryPolicy::Deny
-    };
-    expander.set_macro_boundary_policy(user_policy);
-    let pipeline_options = crate::driver::PipelineOptions {
-        panic_free: compile_options.panic_free,
-        require_axiom_tags: compile_options.require_axiom_tags,
-        allow_axioms: compile_options.allow_axioms,
-        prelude_frozen: true,
-        allow_redefine: compile_options.allow_redefine,
-        ..Default::default()
-    };
     let prelude_options = crate::driver::PipelineOptions {
-        panic_free: compile_options.panic_free,
+        panic_free,
         require_axiom_tags: false,
         allow_axioms: true,
         prelude_frozen: false,
@@ -348,85 +391,44 @@ fn compile_with_mir(
         ..Default::default()
     };
 
-    let mut main_def_name: Option<String> = None;
-    let mut diagnostics = DiagnosticCollector::new();
-
-    // Helper to print diagnostics
-    let print_diagnostics = |diagnostics: &DiagnosticCollector, filename: &str, content: &str| {
-        for diag in &diagnostics.diagnostics {
-            let kind = match diag.level {
-                Level::Error => ReportKind::Error,
-                Level::Warning => ReportKind::Warning,
-                Level::Info => ReportKind::Advice,
-            };
-
-            let mut builder =
-                Report::build(kind, filename, diag.span.map(|s| s.start).unwrap_or(0))
-                    .with_message(&diag.message_with_code());
-
-            if let Some(span) = diag.span {
-                let color = match diag.level {
-                    Level::Error => Color::Red,
-                    Level::Warning => Color::Yellow,
-                    Level::Info => Color::Blue,
-                };
-                builder = builder.with_label(
-                    Label::new((filename, span.start..span.end))
-                        .with_message(&diag.message_with_code())
-                        .with_color(color),
-                );
-            }
-
-            for (span, label) in &diag.labels {
-                builder = builder.with_label(
-                    Label::new((filename, span.start..span.end))
-                        .with_message(label)
-                        .with_color(Color::Cyan),
-                );
-            }
-
-            let report = builder.finish();
-            if let Err(render_error) = report.print((filename, Source::from(content))) {
-                let mut stderr = io::stderr().lock();
-                write_diagnostic_fallback(&mut stderr, filename, diag, &render_error);
-            }
-        }
-    };
-
-    // Load Prelude stack (public API first, then backend-specific implementation layer).
     let mut prelude_modules = Vec::new();
-    for prelude_path in prelude_paths {
-        if !Path::new(prelude_path).exists() {
-            continue;
-        }
-        let content = match fs::read_to_string(prelude_path) {
-            Ok(content) => content,
-            Err(err) => {
-                println!("Error reading prelude {}: {:?}", prelude_path, err);
-                return Err(CompileFailure::Io);
-            }
+    let prelude_paths = if custom_prelude.is_some() {
+        custom_prelude.as_slice()
+    } else {
+        prelude_stack_for_backend(backend)
+    };
+    for &prelude_path in prelude_paths {
+        let custom_source;
+        let (filename, content) = if custom_prelude.is_some() {
+            custom_source = fs::read_to_string(prelude_path).map_err(|err| {
+                eprintln!("Error reading prelude {prelude_path}: {err}");
+                CompileFailure::Io
+            })?;
+            (prelude_path, custom_source.as_str())
+        } else {
+            bundled_layer(prelude_path)?
         };
-        let prelude_module = crate::driver::module_id_for_source(prelude_path);
+        let prelude_module = crate::driver::module_id_for_source(filename);
         expander.set_macro_boundary_policy(frontend::macro_expander::MacroBoundaryPolicy::Deny);
-        crate::set_prelude_macro_boundary_allowlist(&mut expander, &prelude_module);
+        crate::set_prelude_macro_boundary_allowlist(expander, &prelude_module);
         if !prelude_modules.is_empty() {
             expander.set_default_imports(prelude_modules.clone());
         }
         let allow_reserved = env.allows_reserved_primitives();
         env.set_allow_reserved_primitives(true);
-        let _ = crate::driver::process_code(
-            &content,
-            prelude_path,
-            &mut env,
-            &mut expander,
+        let mut diagnostics = DiagnosticCollector::new();
+        let processed = crate::driver::process_code(
+            content,
+            filename,
+            env,
+            expander,
             &prelude_options,
             &mut diagnostics,
         );
         expander.clear_macro_boundary_allowlist();
         env.set_allow_reserved_primitives(allow_reserved);
-        expander.set_macro_boundary_policy(user_policy);
-        if diagnostics.has_errors() {
-            print_diagnostics(&diagnostics, prelude_path, &content);
+        if processed.is_err() || diagnostics.has_errors() {
+            print_diagnostics(&diagnostics, filename, content);
             println!("Prelude compilation failed.");
             return Err(CompileFailure::Prelude);
         }
@@ -440,6 +442,42 @@ fn compile_with_mir(
         expander.set_default_imports(prelude_modules);
     }
 
+    Ok(())
+}
+
+/// Returns true when a native binary was produced.
+pub(crate) fn process_file(
+    path: &str,
+    action: FileAction,
+    compile_options: CompileOptions,
+    custom_prelude: Option<&str>,
+) -> Result<bool, CompileFailure> {
+    let mut env = Env::new();
+    let mut expander = Expander::new();
+    expander.trace_verbose = compile_options.trace_macros;
+    let user_policy = if compile_options.macro_boundary_warn {
+        frontend::macro_expander::MacroBoundaryPolicy::Warn
+    } else {
+        frontend::macro_expander::MacroBoundaryPolicy::Deny
+    };
+    let pipeline_options = crate::driver::PipelineOptions {
+        show_eval: matches!(action, FileAction::Run(_)),
+        panic_free: compile_options.panic_free,
+        require_axiom_tags: compile_options.require_axiom_tags,
+        allow_axioms: compile_options.allow_axioms,
+        prelude_frozen: true,
+        allow_redefine: compile_options.allow_redefine,
+        ..Default::default()
+    };
+    load_prelude(
+        &mut env,
+        &mut expander,
+        compile_options.backend,
+        compile_options.panic_free,
+        custom_prelude,
+    )?;
+    expander.set_macro_boundary_policy(user_policy);
+    let mut diagnostics = DiagnosticCollector::new();
     env.set_allow_redefinition(compile_options.allow_redefine);
 
     // Load Main File
@@ -498,6 +536,37 @@ fn compile_with_mir(
             return Err(CompileFailure::Rejected);
         }
     }
+
+    // Prefer a named entry, even when helpers or inductives follow it.
+    // Dynamic files without an entry retain the top-level evaluator.
+    let mut definitions = result.deployed_definitions.iter().filter(|name| {
+        env.definitions()
+            .get(*name)
+            .is_some_and(|def| def.value.is_some())
+    });
+    let entry = ["main", "entry"].into_iter().find_map(|candidate| {
+        let qualified =
+            crate::driver::qualify_decl_name(result.declared_module.as_deref(), candidate);
+        definitions.clone().find(|name| **name == qualified)
+    });
+    if matches!(action, FileAction::Check | FileAction::Run(_)) {
+        print_diagnostics(&diagnostics, path, &content);
+        diagnostics = DiagnosticCollector::new();
+    }
+    let for_run = matches!(action, FileAction::Run(_));
+    let output_path = match action {
+        FileAction::Check => return Ok(false),
+        FileAction::Run(_)
+            if entry.is_none() && compile_options.backend == BackendMode::Dynamic =>
+        {
+            return Ok(false)
+        }
+        FileAction::Run(path) => path,
+        FileAction::Compile(path) => path.unwrap_or_else(|| "output".to_string()),
+    };
+    let main_def_name = entry
+        .or_else(|| definitions.next_back())
+        .map(|name| sanitize_name(name));
 
     // Codegen Phase
     let mut names: Vec<_> = env.definitions().keys().cloned().collect();
@@ -808,11 +877,6 @@ fn compile_with_mir(
         }
     }
 
-    // Determine Main
-    if let Some(last_name) = result.deployed_definitions.last() {
-        main_def_name = Some(sanitize_name(last_name));
-    }
-
     if diagnostics.has_errors() {
         print_diagnostics(&diagnostics, path, &content);
         println!("Codegen aborted due to safety errors.");
@@ -852,7 +916,7 @@ fn compile_with_mir(
     let paths = NativeBuildPaths {
         build_dir,
         tag: format!("{}_{}", std::process::id(), unique_tag),
-        binary_file: output_path.unwrap_or_else(|| "output".to_string()),
+        binary_file: output_path,
     };
     let dynamic_fallback = || {
         select_backend_code(
@@ -870,9 +934,10 @@ fn compile_with_mir(
         backend_selection,
         &dynamic_fallback,
         &paths,
+        for_run,
         &mut run_rustc,
     )
-    .map(|_| ())
+    .map(|_| true)
 }
 
 /// Where `build_native_binary` writes generated sources, metadata and the binary.
@@ -1018,6 +1083,7 @@ fn build_native_binary(
     selection: BackendSelection,
     dynamic_fallback: &dyn Fn() -> Result<BackendSelection, String>,
     paths: &NativeBuildPaths,
+    for_run: bool,
     rustc: &mut dyn FnMut(&Path, &Path, &Path, RustcOutputMode) -> RustcOutcome,
 ) -> Result<SelectedBackend, CompileFailure> {
     let incremental_dir = paths.build_dir.join("incremental");
@@ -1032,12 +1098,16 @@ fn build_native_binary(
     let mut selected_backend = selection.selected_backend;
 
     write_backend_sources(&selection, &source_file, paths)?;
-    println!(
-        "Compiling {} to {}...",
-        source_file.display(),
-        paths.binary_file
-    );
-    let output_mode = if fallback_on_rustc_error {
+    if !for_run {
+        println!(
+            "Compiling {} to {}...",
+            source_file.display(),
+            paths.binary_file
+        );
+    }
+    // Keep successful runs free of generated Rust warnings. On failure
+    // the captured diagnostics are printed below, including for the fallback.
+    let output_mode = if fallback_on_rustc_error || for_run {
         RustcOutputMode::Capture
     } else {
         RustcOutputMode::Inherit
@@ -1072,26 +1142,29 @@ fn build_native_binary(
                 .build_dir
                 .join(format!("output_{}_dynamic.rs", paths.tag));
             write_backend_sources(&fallback, &dynamic_source, paths)?;
-            println!(
-                "Compiling {} to {}...",
-                dynamic_source.display(),
-                paths.binary_file
-            );
+            if !for_run {
+                println!(
+                    "Compiling {} to {}...",
+                    dynamic_source.display(),
+                    paths.binary_file
+                );
+            }
             selected_backend = fallback.selected_backend;
             outcome = rustc(
                 &dynamic_source,
                 &staged_binary_file,
                 &incremental_dir,
-                RustcOutputMode::Inherit,
+                output_mode,
             );
         }
     }
 
     match outcome {
         RustcOutcome::Succeeded { stdout, stderr } => {
-            // Re-emit captured rustc output (warnings) of a successful typed attempt.
-            print!("{}", stdout);
-            eprint!("{}", stderr);
+            if !for_run {
+                print!("{}", stdout);
+                eprint!("{}", stderr);
+            }
             if let Err(e) =
                 move_compiled_binary(&staged_binary_file, &PathBuf::from(&paths.binary_file))
             {
@@ -1101,10 +1174,12 @@ fn build_native_binary(
                 );
                 return Err(CompileFailure::Io);
             }
-            println!(
-                "Compilation successful. Binary '{}' created.",
-                paths.binary_file
-            );
+            if !for_run {
+                println!(
+                    "Compilation successful. Binary '{}' created.",
+                    paths.binary_file
+                );
+            }
             Ok(selected_backend)
         }
         RustcOutcome::Failed { stdout, stderr } => {
@@ -1153,7 +1228,7 @@ fn select_backend_code(
                 None
             };
             Ok(BackendSelection {
-                code: build_dynamic_code(env, ids, lowered_defs, axiom_stubs, main_def_name),
+                code: build_dynamic_code(env, lowered_defs, axiom_stubs, main_def_name),
                 warning,
                 selected_backend: SelectedBackend::Dynamic,
                 executable_axiom_stubs: if allow_axioms {
@@ -1223,13 +1298,7 @@ fn select_backend_code(
                             .collect(),
                     }),
                     Err(err) => Ok(BackendSelection {
-                        code: build_dynamic_code(
-                            env,
-                            ids,
-                            lowered_defs,
-                            axiom_stubs,
-                            main_def_name,
-                        ),
+                        code: build_dynamic_code(env, lowered_defs, axiom_stubs, main_def_name),
                         warning: Some(format!(
                             "Warning: typed backend unsupported: {}; falling back to dynamic.",
                             err
@@ -1251,7 +1320,7 @@ fn select_backend_code(
                     executable_axiom_stubs: Vec::new(),
                 }),
                 Err(err) => Ok(BackendSelection {
-                    code: build_dynamic_code(env, ids, lowered_defs, axiom_stubs, main_def_name),
+                    code: build_dynamic_code(env, lowered_defs, axiom_stubs, main_def_name),
                     warning: Some(format!(
                         "Warning: typed backend unsupported: {}; falling back to dynamic.",
                         err
@@ -1266,7 +1335,6 @@ fn select_backend_code(
 
 fn build_dynamic_code(
     env: &Env,
-    ids: &mir::types::IdRegistry,
     lowered_defs: &[LoweredDef],
     axiom_stubs: &[AxiomStub],
     main_def_name: &Option<String>,
@@ -1276,39 +1344,8 @@ fn build_dynamic_code(
     code.push_str(&mir::codegen::codegen_prelude());
     code.push('\n');
 
-    let mut ind_names: Vec<_> = env.inductives.keys().cloned().collect();
-    ind_names.sort();
-    for name in ind_names {
-        if let Some(decl) = env.inductives.get(&name) {
-            let ctors = &decl.ctors;
-            for (i, ctor) in ctors.iter().enumerate() {
-                let safe_ctor_name = sanitize_name(&ctor.name);
-                let mut arity = 0;
-                let mut t = &ctor.ty;
-                while let kernel::ast::Term::Pi(_, b, _, _) = &**t {
-                    arity += 1;
-                    t = b;
-                }
-
-                let ctor_id = ids
-                    .ctor_id(&name, i)
-                    .unwrap_or_else(|| mir::types::CtorId::new(mir::types::AdtId::new(&name), i));
-                let runtime_arity = ids
-                    .adt_layouts()
-                    .get(&ctor_id.adt)
-                    .and_then(|layout| layout.variants.get(i))
-                    .map(|variant| variant.fields.len())
-                    .unwrap_or(arity);
-                let ctor_val_code =
-                    codegen_constant(&Literal::InductiveCtor(ctor_id, arity, runtime_arity), 0);
-                code.push_str(&format!(
-                    "fn {}() -> Value {{ {} }}\n",
-                    safe_ctor_name, ctor_val_code
-                ));
-            }
-        }
-    }
-
+    // Dynamic constructors are emitted inline from Literal::InductiveCtor.
+    // Free constructor functions would collide with same-named definitions.
     for stub in axiom_stubs {
         code.push_str(&format!(
             "fn {}() -> Value {{ panic!(\"Axiom accessed at runtime (enabled via --allow-axioms): {}\") }}\n",
