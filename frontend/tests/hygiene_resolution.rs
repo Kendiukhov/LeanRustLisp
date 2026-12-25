@@ -47,6 +47,26 @@ fn test_hygiene_capture_with_superset_scopes() {
 }
 
 #[test]
+fn unscoped_binder_does_not_capture_a_scoped_reference() {
+    let lam = Syntax {
+        kind: SyntaxKind::List(vec![
+            sym("lam", vec![]),
+            sym("x", vec![]),
+            sym("Nat", vec![]),
+            sym("x", vec![ScopeId(1)]),
+        ]),
+        span: mk_span(),
+        scopes: vec![],
+    };
+
+    let term = Desugarer::new().desugar(lam).unwrap();
+    let SurfaceTermKind::Lam(_, _, _, _, body) = term.kind else {
+        panic!("expected lambda");
+    };
+    assert!(matches!(body.kind, SurfaceTermKind::Var(name) if name == "x"));
+}
+
+#[test]
 fn test_hygiene_scope_set_ordering() {
     let lam = Syntax {
         kind: SyntaxKind::List(vec![

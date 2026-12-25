@@ -117,6 +117,22 @@ fn package_cli_new_command_scaffolds_manifest_and_source() {
 }
 
 #[test]
+fn package_cli_new_preserves_existing_source_without_a_manifest() {
+    let root = unique_temp_dir("existing_source");
+    let package = root.join("demo_pkg");
+    fs::create_dir_all(package.join("src")).unwrap();
+    let source = package.join("src/main.lrl");
+    let original = "(def main Nat 42)\n";
+    fs::write(&source, original).unwrap();
+
+    let output = run_cli(&root, &["new", "demo_pkg"]);
+    assert_eq!(fs::read_to_string(&source).unwrap(), original);
+    assert!(!package.join("lrl.toml").exists());
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("main.lrl"));
+}
+
+#[test]
 fn file_runs_use_the_bundled_prelude_and_explicit_main() {
     // No checkout or stdlib in the working directory. Appending a helper or a
     // type declaration must not change the entry point, even inside a module.

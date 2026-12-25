@@ -794,62 +794,28 @@ impl<'a> NllChecker<'a> {
     }
 
     fn check_with_assigned_regions(&mut self) {
-        // 1. Compute Liveness (ignoring regions for now, just locals)
+        // A loan is live through the instruction that last uses its holder.
+        // Walk backward from each block exit and record the live-before set
+        // immediately, so only one working set is needed per block.
         let liveness = compute_liveness(self.body);
-        let mut precise_liveness: HashMap<Location, LocalSet> = HashMap::new();
-
-        // 2. Compute Precise Liveness (Backward per block)
         for (bb_idx, bb_data) in self.body.basic_blocks.iter().enumerate() {
             let bb = BasicBlock(bb_idx as u32);
             let Some(out_live) = liveness.out_set(bb) else {
                 continue;
             };
             let mut live = out_live.clone();
-
-            // Terminator
-            let term_loc = Location {
-                block: bb,
-                statement_index: bb_data.statements.len(),
-            };
-            // Live set at terminator entry
-            // Note: liveness.outs is Live AFTER terminator.
-            // We need Live BEFORE terminator.
-            // But process_terminator updates live to "Before".
-            // Actually, for NLL region liveness, we want to know if it's live *during* the instruction?
-            // "A region R is live at P if a variable with type containing R is live at P".
-            // If we use "Live Before", then at `x=1`, if `y` is dead before `x=1` (because it died at previous stmt), it's fine.
-            // But what if `y` dies IN `x=1`? (e.g. `x = move y`).
-            // Then `y` is live "at start" of `x=move y`.
-            // So checking "Live Before" is correct for conflict at the statement.
-
-            // However, process_terminator modifies `live`.
-            // So we copy `live` (out set), process it, then store it?
-            // No, we process backward.
-            // Start with `out`.
-
-            // Handle Terminator
             if let Some(term) = &bb_data.terminator {
                 crate::analysis::liveness::process_terminator(term, &mut live);
             }
-            precise_liveness.insert(term_loc, live.clone());
+            self.record_region_liveness(&live, Location::new(bb, bb_data.statements.len()));
 
-            // Handle Statements Backward
             for (stmt_idx, stmt) in bb_data.statements.iter().enumerate().rev() {
-                let loc = Location {
-                    block: bb,
-                    statement_index: stmt_idx,
-                };
                 crate::analysis::liveness::process_statement(stmt, &mut live);
-                precise_liveness.insert(loc, live.clone());
+                self.record_region_liveness(&live, Location::new(bb, stmt_idx));
             }
         }
 
-        // 3. Record Region Liveness based on Precise Liveness
-        for (loc, live_locals) in &precise_liveness {
-            self.record_region_liveness(live_locals, *loc);
-        }
-
-        // 4. Generate Constraints & Loans
+        // Generate constraints and loans.
         for (bb_idx, bb_data) in self.body.basic_blocks.iter().enumerate() {
             let bb = BasicBlock(bb_idx as u32);
             for (stmt_idx, stmt) in bb_data.statements.iter().enumerate() {
@@ -894,10 +860,7 @@ impl<'a> NllChecker<'a> {
             }
         }
 
-        // 5. Solve
         self.context.solve(self.body);
-
-        // 6. Check Conflicts
         self.check_conflicts();
     }
 
@@ -2204,29 +2167,21 @@ impl<'a> NllChecker<'a> {
 
     /// Convert the checker state into a structured result for codegen
     pub fn into_result(self) -> BorrowCheckResult {
-        let num_locations = self.context.location_index.len();
-        let location_index = self.context.location_index.clone();
-
-        // Compute loans with live ranges
-        let loans_with_ranges: Vec<LoanWithLiveRange> = self
+        let runtime_checks = self.collect_runtime_checks();
+        let location_index = self.context.location_index;
+        let loans_with_ranges = self
             .loans
-            .iter()
+            .into_iter()
             .map(|loan| {
                 let live_at = self
                     .context
                     .region_values
                     .get(&loan.region)
                     .cloned()
-                    .unwrap_or_else(|| LocationSet::new(num_locations));
-                LoanWithLiveRange {
-                    loan: loan.clone(),
-                    live_at,
-                }
+                    .unwrap_or_else(|| LocationSet::new(location_index.len()));
+                LoanWithLiveRange { loan, live_at }
             })
             .collect();
-
-        // Collect runtime checks
-        let runtime_checks = self.collect_runtime_checks();
 
         let success = self.errors.is_empty();
 

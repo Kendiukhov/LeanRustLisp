@@ -9,6 +9,7 @@ use kernel::checker::Env;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -180,20 +181,22 @@ pub fn build_workspace(cwd: &Path, options: BuildOptions) -> Result<BuildReport>
 pub fn build_workspace_at(root: &Path, options: BuildOptions) -> Result<BuildReport> {
     // Resolve graph + lockfile first so every build operates on a deterministic package set.
     let workspace = resolve_workspace(root)?;
-    let lock_status = ensure_lockfile(&workspace, options.enforce_lockfile())?;
+    let (lockfile, mut fingerprints) = generate_lockfile_and_fingerprints(&workspace)?;
+    let lock_status = ensure_lockfile(&workspace, &lockfile, options.enforce_lockfile())?;
     let mut cache = load_build_cache(&workspace.root_dir)?;
     let mut report = BuildReport {
         lockfile_updated: lock_status.updated,
         ..BuildReport::default()
     };
-    let mut fingerprint_cache = BTreeMap::new();
 
     for package_id in &workspace.topo_order {
         let package = workspace
             .packages
             .get(package_id)
             .ok_or_else(|| anyhow!("internal resolver error: unknown package '{}'", package_id))?;
-        let fingerprint = package_fingerprint(&workspace, package_id, &mut fingerprint_cache)?;
+        let fingerprint = fingerprints
+            .remove(package_id)
+            .ok_or_else(|| anyhow!("missing fingerprint for package '{}'", package_id))?;
         let marker = marker_path(&workspace.root_dir, package_id);
         let cached =
             cache.package_fingerprints.get(package_id) == Some(&fingerprint) && marker.exists();
@@ -228,7 +231,9 @@ pub fn build_workspace_at(root: &Path, options: BuildOptions) -> Result<BuildRep
         report.built.push(package.label());
     }
 
-    write_build_cache(&workspace.root_dir, &cache)?;
+    if !report.built.is_empty() {
+        write_build_cache(&workspace.root_dir, &cache)?;
+    }
     Ok(report)
 }
 
@@ -242,15 +247,12 @@ pub fn run_workspace_package(cwd: &Path, package_name: Option<&str>) -> Result<(
         .ok_or_else(|| anyhow!("internal resolver error: unknown package '{}'", package_id))?;
 
     let outcome = compile_package_closure(&workspace, &package_id)?;
-    if let Some(last_result) = outcome.last_result {
-        if let Some((_, value)) = last_result.evaluated_terms.last() {
-            println!("Result ({}) = {:?}", package.label(), value);
-        } else {
-            println!(
-                "Package '{}' built and loaded successfully.",
-                package.label()
-            );
-        }
+    if let Some((_, value)) = outcome
+        .last_result
+        .as_ref()
+        .and_then(|processed| processed.evaluated_terms.last())
+    {
+        println!("Result ({}) = {:?}", package.label(), value);
     } else {
         println!(
             "Package '{}' built and loaded successfully.",
@@ -336,26 +338,33 @@ pub fn scaffold_new_package(
         Some(path) => cwd.join(path),
         None => cwd.join(name),
     };
+    // Check both paths before creating anything, including dangling symlinks.
+    let manifest_path = package_dir.join(MANIFEST_FILE);
+    let main_path = package_dir.join("src/main.lrl");
+    if manifest_path.symlink_metadata().is_ok() {
+        bail!("manifest already exists at '{}'", manifest_path.display());
+    }
+    if main_path.symlink_metadata().is_ok() {
+        bail!("source already exists at '{}'", main_path.display());
+    }
     fs::create_dir_all(package_dir.join("src")).with_context(|| {
         format!(
             "failed to create package directory '{}'",
             package_dir.display()
         )
     })?;
-    let manifest_path = package_dir.join(MANIFEST_FILE);
-    if manifest_path.exists() {
-        bail!("manifest already exists at '{}'", manifest_path.display());
-    }
     let module_name = sanitize_symbol(name);
     let manifest = format!(
         "[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\n",
         name
     );
-    fs::write(&manifest_path, manifest)
+    // Exclusive creation also protects files that appear after the checks above.
+    fs::File::create_new(&manifest_path)
+        .and_then(|mut file| file.write_all(manifest.as_bytes()))
         .with_context(|| format!("failed to write manifest '{}'", manifest_path.display()))?;
-    let main_path = package_dir.join("src/main.lrl");
     let source = format!("(module {})\n(def main (sort 1) (sort 0))\n", module_name);
-    fs::write(&main_path, source)
+    fs::File::create_new(&main_path)
+        .and_then(|mut file| file.write_all(source.as_bytes()))
         .with_context(|| format!("failed to write source '{}'", main_path.display()))?;
     Ok(package_dir)
 }
@@ -419,9 +428,7 @@ fn resolve_workspace(root: &Path) -> Result<ResolvedWorkspace> {
                 SourceKind::Path(member_root.clone()),
                 &mut ctx,
             )?;
-            if !member_ids.contains(&member_id) {
-                member_ids.push(member_id);
-            }
+            member_ids.push(member_id);
         }
     } else if root_manifest.package.is_some() {
         let root_id = load_package(&root_dir, SourceKind::Path(root_dir.clone()), &mut ctx)?;
@@ -624,10 +631,13 @@ fn topological_order(packages: &BTreeMap<String, ResolvedPackage>) -> Result<Vec
     Ok(order)
 }
 
-fn ensure_lockfile(workspace: &ResolvedWorkspace, enforce: bool) -> Result<LockfileStatus> {
+fn ensure_lockfile(
+    workspace: &ResolvedWorkspace,
+    generated: &Lockfile,
+    enforce: bool,
+) -> Result<LockfileStatus> {
     // In release/locked mode we refuse stale lockfiles instead of auto-rewriting.
     let lock_path = workspace.root_dir.join(LOCK_FILE);
-    let generated = generate_lockfile(workspace)?;
 
     if !lock_path.exists() {
         if enforce {
@@ -636,7 +646,7 @@ fn ensure_lockfile(workspace: &ResolvedWorkspace, enforce: bool) -> Result<Lockf
                 lock_path.display()
             );
         }
-        write_lockfile(&lock_path, &generated)?;
+        write_lockfile(&lock_path, generated)?;
         return Ok(LockfileStatus { updated: true });
     }
 
@@ -645,7 +655,7 @@ fn ensure_lockfile(workspace: &ResolvedWorkspace, enforce: bool) -> Result<Lockf
     let existing: Lockfile = toml::from_str(&existing_text)
         .with_context(|| format!("failed to parse lockfile '{}'", lock_path.display()))?;
 
-    if existing == generated {
+    if &existing == generated {
         return Ok(LockfileStatus { updated: false });
     }
 
@@ -656,13 +666,17 @@ fn ensure_lockfile(workspace: &ResolvedWorkspace, enforce: bool) -> Result<Lockf
         );
     }
 
-    write_lockfile(&lock_path, &generated)?;
+    write_lockfile(&lock_path, generated)?;
     Ok(LockfileStatus { updated: true })
 }
 
-fn generate_lockfile(workspace: &ResolvedWorkspace) -> Result<Lockfile> {
+fn generate_lockfile_and_fingerprints(
+    workspace: &ResolvedWorkspace,
+) -> Result<(Lockfile, BTreeMap<String, String>)> {
     let mut package_entries = Vec::new();
-    for package_id in workspace.packages.keys() {
+    let mut fingerprints = BTreeMap::<String, String>::new();
+    // Dependencies precede their consumers, so each package only needs one source scan.
+    for package_id in &workspace.topo_order {
         let package = workspace.packages.get(package_id).ok_or_else(|| {
             anyhow!(
                 "internal lockfile error: package '{}' not found",
@@ -676,20 +690,36 @@ fn generate_lockfile(workspace: &ResolvedWorkspace) -> Result<Lockfile> {
             .map(|dep| dep.package_id.clone())
             .collect();
         dependencies.sort();
+
+        // Preserve both on-disk hash formats. Only the build fingerprint includes
+        // the edition after the package ID and the sorted dependency fingerprints.
+        let mut parts = package_content_parts(package)?;
+        let content_hash = stable_hash(&parts);
+        parts.insert(1, package.edition.as_bytes().to_vec());
+        for dep_id in &dependencies {
+            let dep_fp = fingerprints
+                .get(dep_id)
+                .ok_or_else(|| anyhow!("missing fingerprint for dependency '{}'", dep_id))?;
+            parts.push(dep_id.as_bytes().to_vec());
+            parts.push(dep_fp.as_bytes().to_vec());
+        }
+        fingerprints.insert(package_id.clone(), stable_hash(&parts));
+
         package_entries.push(LockPackage {
             package_id: package.package_id.clone(),
             name: package.name.clone(),
             resolved_version: package.version.clone(),
             source,
-            content_hash: own_content_hash(package)?,
+            content_hash,
             dependencies,
         });
     }
     package_entries.sort_by(|left, right| left.package_id.cmp(&right.package_id));
-    Ok(Lockfile {
+    let lockfile = Lockfile {
         version: LOCK_VERSION,
         package: package_entries,
-    })
+    };
+    Ok((lockfile, fingerprints))
 }
 
 fn write_lockfile(path: &Path, lockfile: &Lockfile) -> Result<()> {
@@ -732,56 +762,7 @@ fn marker_path(workspace_root: &Path, package_id: &str) -> PathBuf {
         .join("checked.ok")
 }
 
-fn package_fingerprint(
-    workspace: &ResolvedWorkspace,
-    package_id: &str,
-    cache: &mut BTreeMap<String, String>,
-) -> Result<String> {
-    if let Some(existing) = cache.get(package_id) {
-        return Ok(existing.clone());
-    }
-    let package = workspace.packages.get(package_id).ok_or_else(|| {
-        anyhow!(
-            "internal fingerprint error: package '{}' not found",
-            package_id
-        )
-    })?;
-
-    let mut parts = Vec::new();
-    parts.push(package.package_id.as_bytes().to_vec());
-    parts.push(package.edition.as_bytes().to_vec());
-    parts.push(fs::read(&package.manifest_path).with_context(|| {
-        format!(
-            "failed to read manifest for fingerprint '{}'",
-            package.manifest_path.display()
-        )
-    })?);
-    for file in package_source_files(package)? {
-        parts.push(file.to_string_lossy().as_bytes().to_vec());
-        parts.push(
-            fs::read(&file)
-                .with_context(|| format!("failed to read source file '{}'", file.display()))?,
-        );
-    }
-
-    let mut dep_ids: Vec<String> = package
-        .dependencies
-        .iter()
-        .map(|dep| dep.package_id.clone())
-        .collect();
-    dep_ids.sort();
-    for dep_id in dep_ids {
-        let dep_fp = package_fingerprint(workspace, &dep_id, cache)?;
-        parts.push(dep_id.into_bytes());
-        parts.push(dep_fp.into_bytes());
-    }
-
-    let fingerprint = stable_hash(&parts);
-    cache.insert(package_id.to_string(), fingerprint.clone());
-    Ok(fingerprint)
-}
-
-fn own_content_hash(package: &ResolvedPackage) -> Result<String> {
+fn package_content_parts(package: &ResolvedPackage) -> Result<Vec<Vec<u8>>> {
     let mut parts = Vec::new();
     parts.push(package.package_id.as_bytes().to_vec());
     parts.push(fs::read(&package.manifest_path).with_context(|| {
@@ -797,7 +778,7 @@ fn own_content_hash(package: &ResolvedPackage) -> Result<String> {
                 .with_context(|| format!("failed to read source file '{}'", file.display()))?,
         );
     }
-    Ok(stable_hash(&parts))
+    Ok(parts)
 }
 
 fn compile_package_closure(
@@ -808,14 +789,6 @@ fn compile_package_closure(
     // see the same dependency universe the resolver validated.
     let mut required = BTreeSet::new();
     collect_transitive_dependencies(workspace, target_package_id, &mut required)?;
-    required.insert(target_package_id.to_string());
-
-    let order: Vec<String> = workspace
-        .topo_order
-        .iter()
-        .filter(|id| required.contains(id.as_str()))
-        .cloned()
-        .collect();
     let (mut env, mut expander) = fresh_compile_state()?;
     let options = PipelineOptions {
         prelude_frozen: true,
@@ -824,16 +797,19 @@ fn compile_package_closure(
     };
 
     let mut last_result: Option<driver::ProcessingResult> = None;
-    for package_id in order {
+    for package_id in &workspace.topo_order {
+        if !required.contains(package_id) {
+            continue;
+        }
         let package = workspace
             .packages
-            .get(&package_id)
+            .get(package_id)
             .ok_or_else(|| anyhow!("internal compile error: package '{}' not found", package_id))?;
         for source_file in package_source_files(package)? {
             let source = fs::read_to_string(&source_file).with_context(|| {
                 format!("failed to read source file '{}'", source_file.display())
             })?;
-            let rewritten = rewrite_package_imports(workspace, &package_id, &source_file, &source)?;
+            let rewritten = rewrite_package_imports(workspace, package_id, &source_file, &source)?;
             let mut diagnostics = DiagnosticCollector::new();
             let filename = source_file.to_string_lossy().to_string();
             let result = driver::process_code(

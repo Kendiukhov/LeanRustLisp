@@ -111,6 +111,13 @@ fn workspace_build_writes_deterministic_lockfile_and_uses_cache() {
             lock_before
         );
 
+        // A TOML comment makes a redundant rewrite observable without relying on timestamps.
+        let cache_path = fixture.join("build/lrl/cache.toml");
+        let cached = format!(
+            "# keep on cache hit\n{}",
+            fs::read_to_string(&cache_path).unwrap()
+        );
+        fs::write(&cache_path, &cached).unwrap();
         let second = build_workspace_at(&fixture, BuildOptions::default())
             .expect("second workspace build should succeed");
         let lock_after = fs::read_to_string(&lock_path).expect("failed to read generated lockfile");
@@ -119,11 +126,24 @@ fn workspace_build_writes_deterministic_lockfile_and_uses_cache() {
             lock_before, lock_after,
             "lockfile should be deterministic across builds"
         );
-        assert!(
-            !second.skipped.is_empty(),
-            "second build should reuse cache, report={:?}",
-            second
-        );
+        assert!(second.built.is_empty());
+        assert_eq!(second.skipped, first.built);
+        assert_eq!(fs::read_to_string(&cache_path).unwrap(), cached);
+
+        let dep = fixture.join("dep/src/main.lrl");
+        fs::write(&dep, format!("{}\n", fs::read_to_string(&dep).unwrap())).unwrap();
+        let locked = BuildOptions {
+            locked: true,
+            ..BuildOptions::default()
+        };
+        let error = build_workspace_at(&fixture, locked).unwrap_err();
+        assert!(error.to_string().contains("out of date"));
+        assert_eq!(fs::read_to_string(&lock_path).unwrap(), lock_before);
+        assert_eq!(fs::read_to_string(&cache_path).unwrap(), cached);
+
+        let rebuilt = build_workspace_at(&fixture, BuildOptions::default()).unwrap();
+        assert_eq!(rebuilt.built, first.built);
+        assert_ne!(fs::read_to_string(&cache_path).unwrap(), cached);
     });
 }
 

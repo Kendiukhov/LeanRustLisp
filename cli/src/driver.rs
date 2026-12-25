@@ -78,9 +78,18 @@ pub(crate) fn apply_macro_imports(
         ]));
     }
 
-    let mut loading = BTreeSet::new();
+    import_dependencies(imports, expander, diagnostics, &mut BTreeSet::new())?;
+    Ok(syntax_nodes)
+}
+
+fn import_dependencies(
+    imports: Vec<(String, Span)>,
+    expander: &mut Expander,
+    diagnostics: &mut DiagnosticCollector,
+    loading: &mut BTreeSet<String>,
+) -> Result<(), DriverError> {
     for (import_path, span) in imports {
-        let resolved = resolve_import_path(module_id, &import_path);
+        let resolved = resolve_import_path(expander.current_module(), &import_path);
         if !resolved.exists() {
             handle_diagnostic(
                 diagnostics,
@@ -91,11 +100,10 @@ pub(crate) fn apply_macro_imports(
             );
             return Err(DriverError::Other("Macro import not found".to_string()));
         }
-        let import_id = load_macro_module(&resolved, expander, diagnostics, &mut loading)?;
+        let import_id = load_macro_module(&resolved, expander, diagnostics, loading)?;
         expander.import_module(import_id);
     }
-
-    Ok(syntax_nodes)
+    Ok(())
 }
 
 fn handle_diagnostic(
@@ -504,7 +512,23 @@ fn load_macro_module(
     let prev_module = expander.current_module().to_string();
     expander.enter_module(module_id.clone());
 
-    let mut parser = Parser::new(&content);
+    // Restore the caller even when a nested import fails.
+    let loaded = expand_imported_module(module_path, &content, expander, diagnostics, loading);
+    expander.enter_module(prev_module);
+    loading.remove(&module_id);
+    loaded?;
+    expander.mark_module_loaded(&module_id);
+    Ok(module_id)
+}
+
+fn expand_imported_module(
+    module_path: &Path,
+    content: &str,
+    expander: &mut Expander,
+    diagnostics: &mut DiagnosticCollector,
+    loading: &mut BTreeSet<String>,
+) -> Result<(), DriverError> {
+    let mut parser = Parser::new(content);
     let syntax_nodes = match parser.parse() {
         Ok(nodes) => nodes,
         Err(e) => {
@@ -516,36 +540,16 @@ fn load_macro_module(
             .with_code(e.diagnostic_code())
             .with_span(e.span());
             handle_diagnostic(diagnostics, expander, diagnostic);
-            expander.enter_module(prev_module);
-            loading.remove(&module_id);
             return Err(DriverError::ParseValidations(vec![format!("{:?}", e)]));
         }
     };
 
     let (syntax_nodes, imports) = extract_macro_imports(syntax_nodes, expander, diagnostics);
     if diagnostics.has_errors() {
-        expander.enter_module(prev_module);
-        loading.remove(&module_id);
         return Err(DriverError::Other("Macro import error".to_string()));
     }
 
-    for (import_path, span) in imports {
-        let resolved = resolve_import_path(&module_id, &import_path);
-        if !resolved.exists() {
-            handle_diagnostic(
-                diagnostics,
-                expander,
-                Diagnostic::error(format!("Macro import '{}' not found", import_path))
-                    .with_code(CODE_DRIVER_MACRO_IMPORT_MISSING)
-                    .with_span(span),
-            );
-            expander.enter_module(prev_module);
-            loading.remove(&module_id);
-            return Err(DriverError::Other("Macro import not found".to_string()));
-        }
-        let import_id = load_macro_module(&resolved, expander, diagnostics, loading)?;
-        expander.import_module(import_id);
-    }
+    import_dependencies(imports, expander, diagnostics, loading)?;
 
     for node in syntax_nodes {
         let node_span = node.span;
@@ -564,8 +568,6 @@ fn load_macro_module(
                 .with_code(err.diagnostic_code())
                 .with_span(node_span);
                 handle_diagnostic(diagnostics, expander, diagnostic);
-                expander.enter_module(prev_module);
-                loading.remove(&module_id);
                 return Err(DriverError::Other("Macro import error".to_string()));
             }
         }
@@ -581,8 +583,6 @@ fn load_macro_module(
                 .with_code(err.diagnostic_code())
                 .with_span(node_span);
                 handle_diagnostic(diagnostics, expander, diagnostic);
-                expander.enter_module(prev_module);
-                loading.remove(&module_id);
                 return Err(DriverError::Other(
                     "Macro import expansion failed".to_string(),
                 ));
@@ -605,18 +605,13 @@ fn load_macro_module(
                     .with_code(err.diagnostic_code())
                     .with_span(expanded.span);
                     handle_diagnostic(diagnostics, expander, diagnostic);
-                    expander.enter_module(prev_module);
-                    loading.remove(&module_id);
                     return Err(DriverError::Other("Macro import error".to_string()));
                 }
             }
         }
     }
 
-    expander.mark_module_loaded(&module_id);
-    expander.enter_module(prev_module);
-    loading.remove(&module_id);
-    Ok(module_id)
+    Ok(())
 }
 
 /// Compilation/Interpretation Options

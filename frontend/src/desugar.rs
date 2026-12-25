@@ -1,4 +1,4 @@
-use crate::macro_expander::ExpansionError;
+use crate::macro_expander::{Expander, ExpansionError};
 use crate::surface::{
     normalize_scopes, ScopeId, Span, SurfaceTerm, SurfaceTermKind, Syntax, SyntaxKind,
 };
@@ -45,35 +45,6 @@ impl Desugarer {
         format!("{base_name}_g[{id}]")
     }
 
-    fn scopes_compatible(reference_scopes: &[ScopeId], definition_scopes: &[ScopeId]) -> bool {
-        let ref_norm = normalize_scopes(reference_scopes);
-        let def_norm = normalize_scopes(definition_scopes);
-
-        if def_norm.is_empty() {
-            return ref_norm.is_empty();
-        }
-
-        // Compatibility is subset-based: a reference can resolve to a binder when
-        // the binder scopes are contained in the reference scopes.
-        let mut ref_idx = 0usize;
-        let mut def_idx = 0usize;
-        while ref_idx < ref_norm.len() && def_idx < def_norm.len() {
-            match ref_norm[ref_idx].cmp(&def_norm[def_idx]) {
-                std::cmp::Ordering::Equal => {
-                    ref_idx += 1;
-                    def_idx += 1;
-                }
-                std::cmp::Ordering::Less => {
-                    ref_idx += 1;
-                }
-                std::cmp::Ordering::Greater => {
-                    return false;
-                }
-            }
-        }
-        def_idx == def_norm.len()
-    }
-
     fn insert_binding(env: &mut HygieneEnv, name: String, scopes: Vec<ScopeId>, fresh: String) {
         let entry = env.entry(name).or_default();
         entry.insert(scopes, fresh);
@@ -88,10 +59,7 @@ impl Desugarer {
         let defs = env.get(name)?;
         let mut best: Option<(&Vec<ScopeId>, &String)> = None;
         for (def_scopes, def_name) in defs {
-            if !reference_scopes.is_empty() && def_scopes.is_empty() {
-                continue;
-            }
-            if !Self::scopes_compatible(reference_scopes, def_scopes) {
+            if !Expander::scopes_compatible(reference_scopes, def_scopes) {
                 continue;
             }
             let replace = match best {
@@ -1243,13 +1211,11 @@ impl Desugarer {
                     Ok(term)
                 }
             }
-            SyntaxKind::Symbol(ref s) => {
-                let (name, ref_scopes) = self.get_key(&syntax);
-                if let Some(renamed) = self.resolve_binding(env, &name, &ref_scopes) {
-                    Ok(mk_term(SurfaceTermKind::Var(renamed.clone()), span))
-                } else {
-                    Ok(mk_term(SurfaceTermKind::Var(s.clone()), span))
-                }
+            SyntaxKind::Symbol(name) => {
+                let resolved = self
+                    .resolve_binding(env, &name, &syntax.scopes)
+                    .unwrap_or(name);
+                Ok(mk_term(SurfaceTermKind::Var(resolved), span))
             }
             SyntaxKind::Index(base, index) => {
                 if let SyntaxKind::Symbol(base_sym) = &base.kind {

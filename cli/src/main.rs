@@ -300,7 +300,7 @@ fn run_cli() {
                 };
 
                 if let Some(mode) = expand_mode {
-                    print_expansion_output(&file, mode, cli.macro_boundary_warn);
+                    return print_expansion_output(&file, mode, cli.macro_boundary_warn);
                 }
 
                 let mut env = kernel::checker::Env::new();
@@ -363,7 +363,6 @@ fn print_expansion_output(path: &str, mode: ExpandMode, macro_boundary_warn: boo
     } else {
         MacroBoundaryPolicy::Deny
     };
-    expander.set_macro_boundary_policy(user_policy);
     let mut prelude_modules = Vec::new();
     for prelude_path in compiler::prelude_stack_for_backend(compiler::BackendMode::Dynamic) {
         let Ok((filename, content)) = compiler::bundled_layer(prelude_path) else {
@@ -375,6 +374,7 @@ fn print_expansion_output(path: &str, mode: ExpandMode, macro_boundary_warn: boo
         cli::set_prelude_macro_boundary_allowlist(&mut expander, &prelude_module);
         if let Err(err) = load_macros_from_source(&mut expander, content) {
             eprintln!("{}", err);
+            std::process::exit(1);
         }
         expander.clear_macro_boundary_allowlist();
         prelude_modules.push(prelude_module);
@@ -388,13 +388,16 @@ fn print_expansion_output(path: &str, mode: ExpandMode, macro_boundary_warn: boo
         Ok(content) => content,
         Err(e) => {
             eprintln!("Error reading file {}: {:?}", path, e);
-            return;
+            std::process::exit(1);
         }
     };
 
     match expand_source_with_imports(&content, path, &mut expander, mode) {
         Ok(output) => println!("{}", output),
-        Err(err) => eprintln!("{}", err),
+        Err(err) => {
+            eprintln!("{}", err);
+            std::process::exit(1);
+        }
     }
 }
 

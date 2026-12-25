@@ -1490,15 +1490,8 @@ impl Env {
                     total_defs.push((def.name.clone(), def.ty.clone(), val.clone(), def.rec_arg));
 
                     // Find mutual recursion group containing the new definition.
-                    let def_names: Vec<&str> =
-                        total_defs.iter().map(|(n, _, _, _)| n.as_str()).collect();
-                    let call_graph = build_call_graph(
-                        &total_defs
-                            .iter()
-                            .map(|(n, ty, body, _)| (n.clone(), ty.clone(), body.clone()))
-                            .collect::<Vec<_>>(),
-                    );
-                    let mutual_groups = find_mutual_groups(&call_graph, &def_names);
+                    let call_graph = build_call_graph(&total_defs);
+                    let mutual_groups = find_mutual_groups(&call_graph);
 
                     let mut rec_arg = None;
                     if let Some(group) = mutual_groups
@@ -2236,16 +2229,10 @@ fn check_mutual_termination_with_hints(
     }
 
     // Build the call graph: which functions call which
-    let def_names: Vec<&str> = defs.iter().map(|(n, _, _, _)| n.as_str()).collect();
-    let call_graph = build_call_graph(
-        &defs
-            .iter()
-            .map(|(name, ty, body, _)| (name.clone(), ty.clone(), body.clone()))
-            .collect::<Vec<_>>(),
-    );
+    let call_graph = build_call_graph(defs);
 
     // Find mutually recursive groups (functions that call each other)
-    let mutual_groups = find_mutual_groups(&call_graph, &def_names);
+    let mutual_groups = find_mutual_groups(&call_graph);
 
     let mut results = Vec::new();
 
@@ -2447,13 +2434,11 @@ fn check_mutual_termination_with_hints(
     Ok(results)
 }
 
-/// Build a call graph from definitions
-/// Returns a map from function name to set of called function names
-fn collect_called_defs(t: &Rc<Term>, def_names: &HashSet<String>, calls: &mut HashSet<String>) {
-    match &**t {
+fn collect_called_defs<'a>(t: &'a Term, def_names: &HashSet<&str>, calls: &mut HashSet<&'a str>) {
+    match t {
         Term::Const(name, _) => {
-            if def_names.contains(name) {
-                calls.insert(name.clone());
+            if def_names.contains(name.as_str()) {
+                calls.insert(name.as_str());
             }
         }
         Term::App(f, a, _) => {
@@ -2478,16 +2463,16 @@ fn collect_called_defs(t: &Rc<Term>, def_names: &HashSet<String>, calls: &mut Ha
     }
 }
 
-fn build_call_graph(defs: &[(String, Rc<Term>, Rc<Term>)]) -> HashMap<String, Vec<String>> {
-    let def_name_set: HashSet<String> = defs.iter().map(|(n, _, _)| n.clone()).collect();
-    let mut graph = HashMap::new();
+/// Borrow names from the definitions and their bodies. The traversal below
+/// sorts both the nodes and their outgoing edges before visiting them.
+fn build_call_graph(defs: &[TotalDefWithHint]) -> HashMap<&str, HashSet<&str>> {
+    let def_names: HashSet<&str> = defs.iter().map(|(name, _, _, _)| name.as_str()).collect();
+    let mut graph = HashMap::with_capacity(defs.len());
 
-    for (name, _, body) in defs {
+    for (name, _, body, _) in defs {
         let mut calls = HashSet::new();
-        collect_called_defs(body, &def_name_set, &mut calls);
-        let mut calls_vec: Vec<String> = calls.into_iter().collect();
-        calls_vec.sort();
-        graph.insert(name.clone(), calls_vec);
+        collect_called_defs(body, &def_names, &mut calls);
+        graph.insert(name.as_str(), calls);
     }
 
     graph
@@ -2495,10 +2480,7 @@ fn build_call_graph(defs: &[(String, Rc<Term>, Rc<Term>)]) -> HashMap<String, Ve
 
 /// Find groups of mutually recursive functions
 /// Returns a list of groups, where each group contains function names that call each other
-fn find_mutual_groups<'a>(
-    call_graph: &HashMap<String, Vec<String>>,
-    def_names: &[&'a str],
-) -> Vec<Vec<&'a str>> {
+fn find_mutual_groups<'a>(call_graph: &HashMap<&'a str, HashSet<&str>>) -> Vec<Vec<&'a str>> {
     struct TarjanState {
         index: usize,
         indices: Vec<Option<usize>>,
@@ -2553,9 +2535,8 @@ fn find_mutual_groups<'a>(
         }
     }
 
-    let mut names: Vec<&'a str> = def_names.to_vec();
-    names.sort();
-    names.dedup();
+    let mut names: Vec<&str> = call_graph.keys().copied().collect();
+    names.sort_unstable();
 
     let mut name_to_index = HashMap::new();
     for (idx, name) in names.iter().enumerate() {
@@ -2567,12 +2548,11 @@ fn find_mutual_groups<'a>(
         if let Some(calls) = call_graph.get(*name) {
             let mut indices = Vec::new();
             for called in calls {
-                if let Some(&called_idx) = name_to_index.get(called.as_str()) {
+                if let Some(&called_idx) = name_to_index.get(*called) {
                     indices.push(called_idx);
                 }
             }
             indices.sort_unstable();
-            indices.dedup();
             edges[idx] = indices;
         }
     }
@@ -2984,8 +2964,7 @@ fn extract_rec_app(t: &Rc<Term>) -> Option<(String, Vec<Rc<Term>>)> {
 }
 
 fn recursor_major_arg(decl: &InductiveDecl, args: &[Rc<Term>]) -> Option<Rc<Term>> {
-    let (binders, _) = extract_pi_binders(&decl.ty);
-    let num_indices = binders.len().saturating_sub(decl.num_params);
+    let num_indices = count_pi_binders(&decl.ty).saturating_sub(decl.num_params);
     let minor_start = decl.num_params + 1;
     let minor_end = minor_start + decl.ctors.len();
     let major_idx = minor_end + num_indices;
@@ -4272,10 +4251,10 @@ fn extract_ctor_args(ty: &Rc<Term>, ind_name: &str) -> Vec<(Option<String>, Rc<T
 
 fn count_pi_binders(ty: &Rc<Term>) -> usize {
     let mut count = 0;
-    let mut current = ty.clone();
-    while let Term::Pi(_, body, _, _) = &*current {
+    let mut current = ty.as_ref();
+    while let Term::Pi(_, body, _, _) = current {
         count += 1;
-        current = body.clone();
+        current = body;
     }
     count
 }

@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::analysis::nll::NllChecker;
+    use crate::analysis::nll::{Location, NllChecker};
     use crate::types::{AdtId, CtorId, MirType, Mutability, Region};
     use crate::LocalDecl;
     use crate::*;
@@ -112,6 +112,11 @@ mod tests {
             checker.errors.is_empty(),
             "Mutation after last use should pass in NLL"
         );
+        let checked = checker.into_result();
+        let at = |index| Location::new(BasicBlock(0), index);
+        assert_eq!(checked.active_loans_at(at(2)).len(), 1);
+        assert!(checked.active_loans_at(at(3)).is_empty());
+        assert!(checked.active_loans_at(at(4)).is_empty());
     }
 
     #[test]

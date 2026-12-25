@@ -1,4 +1,5 @@
 use kernel::ast::{AxiomTag, FunctionKind, Totality, Transparency};
+use std::fmt::Write;
 
 /// Source location info
 #[derive(Debug, Clone, PartialEq, Eq, Copy)]
@@ -15,32 +16,28 @@ pub struct ScopeId(pub usize);
 
 /// Normalize scope sets: sort and deduplicate for deterministic hygiene.
 pub fn normalize_scopes(scopes: &[ScopeId]) -> Vec<ScopeId> {
-    if scopes.len() <= 1 {
-        return scopes.to_vec();
-    }
-    let mut normalized = scopes.to_vec();
-    normalized.sort();
-    normalized.dedup();
-    normalized
+    normalized(scopes.to_vec())
+}
+
+fn normalized(mut scopes: Vec<ScopeId>) -> Vec<ScopeId> {
+    scopes.sort_unstable();
+    scopes.dedup();
+    scopes
 }
 
 /// Return a normalized scope set with `scope` inserted.
 pub fn scopes_with(scopes: &[ScopeId], scope: ScopeId) -> Vec<ScopeId> {
-    if scopes.contains(&scope) {
-        return normalize_scopes(scopes);
-    }
-    let mut next = scopes.to_vec();
+    let mut next = Vec::with_capacity(scopes.len() + 1);
+    next.extend_from_slice(scopes);
     next.push(scope);
-    normalize_scopes(&next)
+    normalized(next)
 }
 
 /// Return a normalized scope set with `scope` removed.
 pub fn scopes_without(scopes: &[ScopeId], scope: ScopeId) -> Vec<ScopeId> {
-    if !scopes.contains(&scope) {
-        return normalize_scopes(scopes);
-    }
-    let next: Vec<ScopeId> = scopes.iter().cloned().filter(|s| *s != scope).collect();
-    normalize_scopes(&next)
+    let mut next = scopes.to_vec();
+    next.retain(|s| *s != scope);
+    normalized(next)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,45 +53,62 @@ impl Syntax {
     }
 
     pub fn pretty_print_stable(&self) -> String {
+        let mut out = String::new();
+        self.write_pretty(&mut out);
+        out
+    }
+
+    // Append into one buffer so nested lists don't copy their children at each level.
+    fn write_pretty(&self, out: &mut String) {
         match &self.kind {
-            SyntaxKind::List(list) => {
-                let inner: Vec<String> = list.iter().map(|s| s.pretty_print_stable()).collect();
-                format!("({})", inner.join(" "))
+            SyntaxKind::List(list) => Self::write_list(out, list, '(', ')'),
+            SyntaxKind::BracedList(list) => Self::write_list(out, list, '{', '}'),
+            SyntaxKind::Index(base, index) => {
+                base.write_pretty(out);
+                out.push('[');
+                index.write_pretty(out);
+                out.push(']');
             }
-            SyntaxKind::BracedList(list) => {
-                let inner: Vec<String> = list.iter().map(|s| s.pretty_print_stable()).collect();
-                format!("{{{}}}", inner.join(" "))
+            SyntaxKind::Symbol(s) | SyntaxKind::Float(s) => out.push_str(s),
+            SyntaxKind::String(s) => {
+                out.push('"');
+                write_escaped(out, s);
+                out.push('"');
             }
-            SyntaxKind::Index(base, index) => format!(
-                "{}[{}]",
-                base.pretty_print_stable(),
-                index.pretty_print_stable()
-            ),
-            SyntaxKind::Symbol(s) => s.clone(),
-            SyntaxKind::String(s) => format!("\"{}\"", escape_string(s)),
-            SyntaxKind::Int(n) => n.to_string(),
-            SyntaxKind::Float(bits) => bits.clone(),
-            SyntaxKind::Hole => "_".to_string(),
+            SyntaxKind::Int(n) => write!(out, "{n}").expect("writing to a String cannot fail"),
+            SyntaxKind::Hole => out.push('_'),
         }
+    }
+
+    fn write_list(out: &mut String, list: &[Syntax], open: char, close: char) {
+        out.push(open);
+        for (i, item) in list.iter().enumerate() {
+            if i != 0 {
+                out.push(' ');
+            }
+            item.write_pretty(out);
+        }
+        out.push(close);
     }
 
     pub fn with_scope(&self, scope: ScopeId) -> Syntax {
         Syntax {
             scopes: scopes_with(&self.scopes, scope),
-            ..self.clone()
+            kind: self.kind.clone(),
+            span: self.span,
         }
     }
 
     pub fn without_scope(&self, scope: ScopeId) -> Syntax {
         Syntax {
             scopes: scopes_without(&self.scopes, scope),
-            ..self.clone()
+            kind: self.kind.clone(),
+            span: self.span,
         }
     }
 }
 
-fn escape_string(input: &str) -> String {
-    let mut out = String::new();
+fn write_escaped(out: &mut String, input: &str) {
     for ch in input.chars() {
         match ch {
             '\\' => out.push_str("\\\\"),
@@ -105,7 +119,6 @@ fn escape_string(input: &str) -> String {
             _ => out.push(ch),
         }
     }
-    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

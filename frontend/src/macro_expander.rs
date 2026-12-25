@@ -1,7 +1,5 @@
 use crate::diagnostics::Diagnostic;
-use crate::surface::{
-    normalize_scopes, scopes_with, scopes_without, ScopeId, Span, Syntax, SyntaxKind,
-};
+use crate::surface::{normalize_scopes, scopes_with, ScopeId, Span, Syntax, SyntaxKind};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use thiserror::Error;
 
@@ -105,7 +103,20 @@ pub struct MacroTraceEntry {
 struct MacroCallFrame {
     key: String,
     name: String,
-    span: Span,
+    input_spans: Vec<Span>,
+}
+
+// Cached syntax uses positions in the call, independent of source coordinates.
+// Slot 0 denotes the call site. Argument nodes follow in key traversal order.
+// Two parameters can have identical source spans when an outer macro duplicates
+// an argument, so the positions must stay distinct even then.
+fn span_slot(index: usize) -> Span {
+    Span {
+        start: index,
+        end: index,
+        line: 0,
+        col: 0,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -499,13 +510,14 @@ impl Expander {
         ScopeId(id)
     }
 
+    /// Binder scopes must be a subset of the reference scopes. An unscoped
+    /// binder can only capture an unscoped reference.
     pub fn scopes_compatible(reference_scopes: &[ScopeId], definition_scopes: &[ScopeId]) -> bool {
+        if definition_scopes.is_empty() {
+            return reference_scopes.is_empty();
+        }
         let ref_norm = normalize_scopes(reference_scopes);
         let def_norm = normalize_scopes(definition_scopes);
-
-        if def_norm.is_empty() {
-            return ref_norm.is_empty();
-        }
 
         let mut ref_idx = 0usize;
         let mut def_idx = 0usize;
@@ -527,17 +539,11 @@ impl Expander {
     }
 
     pub fn add_scope(syntax: &Syntax, scope: ScopeId) -> Syntax {
-        Syntax {
-            scopes: scopes_with(&syntax.scopes, scope),
-            ..syntax.clone()
-        }
+        syntax.with_scope(scope)
     }
 
     pub fn remove_scope(syntax: &Syntax, scope: ScopeId) -> Syntax {
-        Syntax {
-            scopes: scopes_without(&syntax.scopes, scope),
-            ..syntax.clone()
-        }
+        syntax.without_scope(scope)
     }
 
     pub fn expand(&mut self, syntax: Syntax) -> Result<Option<Syntax>, ExpansionError> {
@@ -569,7 +575,6 @@ impl Expander {
 
     /// Expand only a single macro step (returns Syntax), useful for :expand-1.
     pub fn expand_syntax_once(&mut self, syntax: Syntax) -> Result<Syntax, ExpansionError> {
-        self.last_env_version = Some(self.macro_env_version());
         self.begin_expansion_session();
         let mut trace = Vec::new();
         let mut did_expand = false;
@@ -592,7 +597,6 @@ impl Expander {
         &mut self,
         syntax: Syntax,
     ) -> Result<(Option<Syntax>, Vec<MacroTraceEntry>), ExpansionError> {
-        self.last_env_version = Some(self.macro_env_version());
         self.begin_expansion_session();
         let mut trace = Vec::new();
         let mut did_expand = false;
@@ -619,18 +623,11 @@ impl Expander {
     }
 
     pub fn take_expansion_trace(&mut self) -> Vec<MacroTraceEntry> {
-        let trace = self
-            .expansion_trace
-            .iter()
+        self.expansion_trace
+            .drain(..)
             .enumerate()
-            .map(|(depth, (name, span))| MacroTraceEntry {
-                name: name.clone(),
-                span: *span,
-                depth,
-            })
-            .collect();
-        self.expansion_trace.clear();
-        trace
+            .map(|(depth, (name, span))| MacroTraceEntry { name, span, depth })
+            .collect()
     }
 
     /// The macro calls expanded since the previous call (see `expanded_call_sites`).
@@ -650,60 +647,39 @@ impl Expander {
         std::mem::take(&mut self.pending_diagnostics)
     }
 
-    fn current_trace_entries(&self) -> Vec<MacroTraceEntry> {
-        self.expansion_trace
-            .iter()
-            .enumerate()
-            .map(|(depth, (name, span))| MacroTraceEntry {
-                name: name.clone(),
-                span: *span,
-                depth,
-            })
-            .collect()
-    }
-
-    fn record_expansion_limit_diagnostic(&mut self, span: Span, message: String) {
-        let trace = self.current_trace_entries();
-        let mut diagnostic = Diagnostic::error(message)
-            .with_code(CODE_EXPANSION_LIMIT)
-            .with_span(span);
-        for entry in trace {
-            diagnostic =
-                diagnostic.with_label(entry.span, format!("macro expansion: {}", entry.name));
+    fn record_macro_diagnostic(&mut self, mut diagnostic: Diagnostic) {
+        for (name, span) in &self.expansion_trace {
+            diagnostic = diagnostic.with_label(*span, format!("macro expansion: {}", name));
         }
         self.pending_diagnostics.push(diagnostic);
     }
 
+    fn record_expansion_limit_diagnostic(&mut self, span: Span, message: String) {
+        let diagnostic = Diagnostic::error(message)
+            .with_code(CODE_EXPANSION_LIMIT)
+            .with_span(span);
+        self.record_macro_diagnostic(diagnostic);
+    }
+
     fn record_expansion_cycle_diagnostic(&mut self, span: Span, cycle: &[String]) {
-        let mut diagnostic = Diagnostic::error(format!(
+        let diagnostic = Diagnostic::error(format!(
             "Macro expansion cycle detected: {}",
             cycle.join(" -> ")
         ))
         .with_code(CODE_EXPANSION_CYCLE)
         .with_span(span);
-        for frame in &self.macro_call_stack {
-            diagnostic =
-                diagnostic.with_label(frame.span, format!("macro expansion: {}", frame.name));
-        }
-        for entry in self.current_trace_entries() {
-            diagnostic =
-                diagnostic.with_label(entry.span, format!("macro expansion: {}", entry.name));
-        }
-        self.pending_diagnostics.push(diagnostic);
+        self.record_macro_diagnostic(diagnostic);
     }
 
-    fn ensure_expansion_cache_fingerprint(&mut self) {
+    fn begin_expansion_session(&mut self) {
         let fingerprint = self.macro_env_fingerprint();
+        self.last_env_version = Some(Self::stable_fingerprint_hash(&fingerprint));
         // A changed fingerprint means at least one transitive module dependency
         // changed, so cached expansions are no longer valid.
         if self.expansion_cache_env_fingerprint.as_ref() != Some(&fingerprint) {
             self.expansion_cache.clear();
             self.expansion_cache_env_fingerprint = Some(fingerprint);
         }
-    }
-
-    fn begin_expansion_session(&mut self) {
-        self.ensure_expansion_cache_fingerprint();
         self.expansion_trace.clear();
         self.active_macro_keys.clear();
         self.macro_call_stack.clear();
@@ -727,29 +703,24 @@ impl Expander {
         out.push(']');
     }
 
-    fn append_syntax_key(out: &mut String, syntax: &Syntax) {
-        match &syntax.kind {
-            SyntaxKind::List(items) => {
-                out.push_str("L(");
+    fn append_syntax_key(out: &mut String, syntax: &mut Syntax, spans: &mut Vec<Span>) {
+        let slot = span_slot(spans.len());
+        spans.push(std::mem::replace(&mut syntax.span, slot));
+        let is_list = matches!(syntax.kind, SyntaxKind::List(_));
+        match &mut syntax.kind {
+            SyntaxKind::List(items) | SyntaxKind::BracedList(items) => {
+                out.push_str(if is_list { "L(" } else { "B(" });
                 for item in items {
-                    Self::append_syntax_key(out, item);
-                    out.push(';');
-                }
-                out.push(')');
-            }
-            SyntaxKind::BracedList(items) => {
-                out.push_str("B(");
-                for item in items {
-                    Self::append_syntax_key(out, item);
+                    Self::append_syntax_key(out, item, spans);
                     out.push(';');
                 }
                 out.push(')');
             }
             SyntaxKind::Index(base, index) => {
                 out.push_str("I(");
-                Self::append_syntax_key(out, base);
+                Self::append_syntax_key(out, base, spans);
                 out.push(';');
-                Self::append_syntax_key(out, index);
+                Self::append_syntax_key(out, index, spans);
                 out.push(')');
             }
             SyntaxKind::Symbol(symbol) => {
@@ -774,7 +745,15 @@ impl Expander {
         Self::append_scopes_key(out, &syntax.scopes);
     }
 
-    fn macro_call_key(&self, macro_name: &str, args: &[Syntax]) -> String {
+    fn prepare_macro_call(
+        &self,
+        macro_name: &str,
+        args: &mut [Syntax],
+        call_site: Span,
+    ) -> (String, Vec<Span>) {
+        // Keep locations separate so repeated calls can share a cache entry.
+        let mut spans = Vec::with_capacity(args.len() + 1);
+        spans.push(call_site);
         let mut key = String::new();
         key.push_str("M:");
         Self::append_text_key(&mut key, &self.current_module);
@@ -784,10 +763,18 @@ impl Expander {
         key.push_str(&args.len().to_string());
         key.push('|');
         for arg in args {
-            Self::append_syntax_key(&mut key, arg);
+            Self::append_syntax_key(&mut key, arg, &mut spans);
             key.push('|');
         }
-        key
+        (key, spans)
+    }
+
+    /// Trace entries and diagnostics always refer to the original source.
+    fn source_span(&self, mut span: Span) -> Span {
+        for frame in self.macro_call_stack.iter().rev() {
+            span = frame.input_spans[span.start];
+        }
+        span
     }
 
     fn macro_cycle_from_key(&self, key: &str, macro_name: &str) -> Vec<String> {
@@ -838,7 +825,7 @@ impl Expander {
             macro_name,
             labels.join(", ")
         );
-        let mut diagnostic = match self.macro_boundary_policy {
+        let diagnostic = match self.macro_boundary_policy {
             MacroBoundaryPolicy::Warn => Diagnostic::warning(message.clone())
                 .with_code(CODE_EXPANSION_MACRO_BOUNDARY),
             MacroBoundaryPolicy::Deny => {
@@ -847,10 +834,7 @@ impl Expander {
             }
         }
         .with_span(call_site);
-        for (name, span) in &self.expansion_trace {
-            diagnostic = diagnostic.with_label(*span, format!("macro expansion: {}", name));
-        }
-        self.pending_diagnostics.push(diagnostic);
+        self.record_macro_diagnostic(diagnostic);
 
         if self.macro_boundary_policy == MacroBoundaryPolicy::Deny {
             return Err(ExpansionError::MacroBoundaryDenied {
@@ -1329,18 +1313,21 @@ impl Expander {
             return Ok(Some(syntax));
         }
 
-        match &syntax.kind {
-            SyntaxKind::List(list) => {
-                if list.is_empty() {
-                    return Ok(Some(Syntax {
-                        kind: SyntaxKind::List(vec![]),
-                        ..syntax.clone()
-                    }));
-                }
-
-                if let SyntaxKind::Symbol(s) = &list[0].kind {
+        let kind = match syntax.kind {
+            SyntaxKind::List(mut list) => {
+                if let Some((
+                    Syntax {
+                        kind: SyntaxKind::Symbol(s),
+                        ..
+                    },
+                    args,
+                )) = list.split_first_mut()
+                {
                     if s == "quote" {
-                        return Ok(Some(syntax.clone()));
+                        return Ok(Some(Syntax {
+                            kind: SyntaxKind::List(list),
+                            ..syntax
+                        }));
                     }
 
                     if s == "quasiquote" {
@@ -1352,7 +1339,10 @@ impl Expander {
                             ));
                         }
                         if limit == ExpansionLimit::SingleStep {
-                            return Ok(Some(syntax.clone()));
+                            return Ok(Some(Syntax {
+                                kind: SyntaxKind::List(list),
+                                ..syntax
+                            }));
                         }
                         let expanded =
                             self.expand_quasiquote_internal(&list[1], limit, state, depth)?;
@@ -1419,8 +1409,14 @@ impl Expander {
                             ));
                         }
 
-                        let body = list[3].clone();
-                        self.record_allowlist_redefinition_warning(&name, syntax.span);
+                        let mut body = list[3].clone();
+                        if !self.macro_call_stack.is_empty() {
+                            Self::remap_spans(&mut body, &|span| self.source_span(span));
+                        }
+                        self.record_allowlist_redefinition_warning(
+                            &name,
+                            self.source_span(syntax.span),
+                        );
                         self.add_macro(name, args, body);
 
                         if limit == ExpansionLimit::SingleStep {
@@ -1433,23 +1429,24 @@ impl Expander {
                     if is_reserved_macro_name(s) {
                         // Reserved forms are not macro-expandable; expand their arguments only.
                     } else if let Some(def) = self.resolve_macro(s) {
-                        let args = list[1..].to_vec();
-                        let call_key = self.macro_call_key(s, &args);
+                        let call_site = self.source_span(syntax.span);
+                        let (call_key, input_spans) = self.prepare_macro_call(s, args, syntax.span);
 
                         if limit == ExpansionLimit::Full {
-                            if let Some(cached) = self.expansion_cache.get(&call_key).cloned() {
-                                self.record_expanded_call_site(s, syntax.span, depth);
+                            if let Some(mut cached) = self.expansion_cache.get(&call_key).cloned() {
+                                Self::remap_spans(&mut cached, &|slot| input_spans[slot.start]);
+                                self.record_expanded_call_site(s, call_site, depth);
                                 if state.trace_enabled {
                                     state.trace.push(MacroTraceEntry {
                                         name: s.clone(),
-                                        span: syntax.span,
+                                        span: call_site,
                                         depth,
                                     });
                                 }
                                 self.check_macro_boundary(
                                     s,
                                     &def.origin_module,
-                                    syntax.span,
+                                    call_site,
                                     &cached,
                                 )?;
                                 return Ok(Some(cached));
@@ -1458,34 +1455,34 @@ impl Expander {
 
                         if self.active_macro_keys.contains(&call_key) {
                             let cycle = self.macro_cycle_from_key(&call_key, s);
-                            self.record_expansion_cycle_diagnostic(syntax.span, &cycle);
+                            self.record_expansion_cycle_diagnostic(call_site, &cycle);
                             return Err(ExpansionError::MacroExpansionCycle { cycle });
                         }
 
                         if state.trace_enabled {
                             state.trace.push(MacroTraceEntry {
                                 name: s.clone(),
-                                span: syntax.span,
+                                span: call_site,
                                 depth,
                             });
                         }
 
-                        self.expansion_trace.push((s.clone(), syntax.span));
-                        self.record_expanded_call_site(s, syntax.span, depth);
+                        self.expansion_trace.push((s.clone(), call_site));
+                        self.record_expanded_call_site(s, call_site, depth);
                         self.active_macro_keys.insert(call_key.clone());
                         self.macro_call_stack.push(MacroCallFrame {
                             key: call_key.clone(),
                             name: s.clone(),
-                            span: syntax.span,
+                            input_spans,
                         });
 
-                        let result = (|| -> Result<Option<Syntax>, ExpansionError> {
+                        let mut result = (|| -> Result<Option<Syntax>, ExpansionError> {
                             if depth >= self.expansion_depth_limit {
                                 let message = format!(
                                     "Macro expansion depth limit exceeded (limit {}). Possible recursive macro expansion.",
                                     self.expansion_depth_limit
                                 );
-                                self.record_expansion_limit_diagnostic(syntax.span, message);
+                                self.record_expansion_limit_diagnostic(call_site, message);
                                 return Err(ExpansionError::ExpansionDepthLimitExceeded {
                                     limit: self.expansion_depth_limit,
                                 });
@@ -1496,19 +1493,19 @@ impl Expander {
                                     "Macro expansion step limit exceeded (limit {}). Possible recursive macro expansion.",
                                     state.budget.limit
                                 );
-                                self.record_expansion_limit_diagnostic(syntax.span, message);
+                                self.record_expansion_limit_diagnostic(call_site, message);
                                 return Err(ExpansionError::ExpansionStepLimitExceeded {
                                     limit: state.budget.limit,
                                 });
                             }
 
-                            let expanded = self.substitute_macro_args(&def, &args, syntax.span)?;
+                            let expanded = self.substitute_macro_args(&def, args)?;
 
                             if limit == ExpansionLimit::SingleStep {
                                 self.check_macro_boundary(
                                     s,
                                     &def.origin_module,
-                                    syntax.span,
+                                    call_site,
                                     &expanded,
                                 )?;
                                 state.mark_expanded();
@@ -1522,7 +1519,7 @@ impl Expander {
                                 self.check_macro_boundary(
                                     s,
                                     &def.origin_module,
-                                    syntax.span,
+                                    call_site,
                                     expanded_full,
                                 )?;
                                 self.expansion_cache
@@ -1532,80 +1529,64 @@ impl Expander {
                             Ok(res)
                         })();
 
-                        self.macro_call_stack.pop();
+                        let frame = self.macro_call_stack.pop().expect("active macro call");
+                        if let Ok(Some(expanded)) = &mut result {
+                            Self::remap_spans(expanded, &|slot| frame.input_spans[slot.start]);
+                        }
                         self.active_macro_keys.remove(&call_key);
                         self.expansion_trace.pop();
 
                         return result;
                     }
                 }
-
-                let mut new_list = Vec::new();
-                for item in list.iter() {
-                    let expanded_item = if state.single_step_done(limit) {
-                        Some(item.clone())
-                    } else {
-                        self.expand_macros_internal(item.clone(), limit, state, depth)?
-                    };
-                    if let Some(expanded_item) = expanded_item {
-                        new_list.push(expanded_item);
-                    }
-                }
-
-                Ok(Some(Syntax {
-                    kind: SyntaxKind::List(new_list),
-                    ..syntax.clone()
-                }))
+                SyntaxKind::List(self.expand_items(list, limit, state, depth)?)
             }
-            SyntaxKind::BracedList(list) => {
-                let mut new_list = Vec::new();
-                for item in list.iter() {
-                    let expanded_item = if state.single_step_done(limit) {
-                        Some(item.clone())
-                    } else {
-                        self.expand_macros_internal(item.clone(), limit, state, depth)?
-                    };
-                    if let Some(expanded_item) = expanded_item {
-                        new_list.push(expanded_item);
-                    }
-                }
-
-                Ok(Some(Syntax {
-                    kind: SyntaxKind::BracedList(new_list),
-                    ..syntax.clone()
-                }))
+            SyntaxKind::BracedList(items) => {
+                SyntaxKind::BracedList(self.expand_items(items, limit, state, depth)?)
             }
             SyntaxKind::Index(base, index) => {
-                let new_base = if state.single_step_done(limit) {
-                    Some((**base).clone())
-                } else {
-                    self.expand_macros_internal((**base).clone(), limit, state, depth)?
-                }
-                .ok_or(ExpansionError::InvalidSyntax(
-                    "index".to_string(),
-                    "Index base expanded to empty".to_string(),
-                ))?;
-                let new_index = if state.single_step_done(limit) {
-                    Some((**index).clone())
-                } else {
-                    self.expand_macros_internal((**index).clone(), limit, state, depth)?
-                }
-                .ok_or(ExpansionError::InvalidSyntax(
-                    "index".to_string(),
-                    "Index expression expanded to empty".to_string(),
-                ))?;
-
-                Ok(Some(Syntax {
-                    kind: SyntaxKind::Index(Box::new(new_base), Box::new(new_index)),
-                    ..syntax.clone()
-                }))
+                let base = self
+                    .expand_macros_internal(*base, limit, state, depth)?
+                    .ok_or_else(|| {
+                        ExpansionError::InvalidSyntax(
+                            "index".to_string(),
+                            "Index base expanded to empty".to_string(),
+                        )
+                    })?;
+                let index = self
+                    .expand_macros_internal(*index, limit, state, depth)?
+                    .ok_or_else(|| {
+                        ExpansionError::InvalidSyntax(
+                            "index".to_string(),
+                            "Index expression expanded to empty".to_string(),
+                        )
+                    })?;
+                SyntaxKind::Index(Box::new(base), Box::new(index))
             }
-            _ => Ok(Some(syntax.clone())),
+            leaf => leaf,
+        };
+        Ok(Some(Syntax { kind, ..syntax }))
+    }
+
+    // Move each child into expansion so nested forms aren't copied once
+    // for every ancestor. A consumed macro definition contributes no item.
+    fn expand_items(
+        &mut self,
+        items: Vec<Syntax>,
+        limit: ExpansionLimit,
+        state: &mut ExpansionState<'_>,
+        depth: usize,
+    ) -> Result<Vec<Syntax>, ExpansionError> {
+        let mut expanded = Vec::with_capacity(items.len());
+        for item in items {
+            if let Some(child) = self.expand_macros_internal(item, limit, state, depth)? {
+                expanded.push(child);
+            }
         }
+        Ok(expanded)
     }
 
     pub fn expand_all_macros(&mut self, syntax: Syntax) -> Result<Option<Syntax>, ExpansionError> {
-        self.last_env_version = Some(self.macro_env_version());
         self.begin_expansion_session();
         let mut trace = Vec::new();
         let mut did_expand = false;
@@ -1618,7 +1599,6 @@ impl Expander {
         &mut self,
         def: &MacroDef,
         args: &[Syntax],
-        call_site_span: Span,
     ) -> Result<Syntax, ExpansionError> {
         if args.len() != def.args.len() {
             return Err(ExpansionError::ArgumentCountMismatch(
@@ -1630,17 +1610,8 @@ impl Expander {
 
         let macro_scope = self.new_scope();
 
-        let mut subst_env = HashMap::new(); // Use HashMap for local subst, order doesn't matter as we lookup by name
-        for (i, arg_name) in def.args.iter().enumerate() {
-            subst_env.insert(arg_name.clone(), args[i].clone());
-        }
-
-        let substituted = Self::substitute_rec_with_scope(&def.body, &subst_env, macro_scope, 0)?;
-        Ok(Self::remap_spans_for_scope(
-            &substituted,
-            macro_scope,
-            call_site_span,
-        ))
+        let subst_env = def.args.iter().map(String::as_str).zip(args).collect();
+        Self::substitute_rec_with_scope(&def.body, &subst_env, macro_scope, 0)
     }
 
     /// Substitutes the macro arguments for the parameters in a template. `quasi_depth` is the
@@ -1651,20 +1622,20 @@ impl Expander {
     /// replaced).
     fn substitute_rec_with_scope(
         syntax: &Syntax,
-        subst_env: &HashMap<String, Syntax>,
+        subst_env: &HashMap<&str, &Syntax>,
         macro_scope: ScopeId,
         quasi_depth: usize,
     ) -> Result<Syntax, ExpansionError> {
         match &syntax.kind {
             SyntaxKind::Symbol(s) => {
                 if quasi_depth == 0 {
-                    if let Some(replacement) = subst_env.get(s) {
+                    if let Some(&replacement) = subst_env.get(s.as_str()) {
                         return Ok(replacement.clone());
                     }
                 }
                 Ok(Syntax {
                     kind: SyntaxKind::Symbol(s.clone()),
-                    span: syntax.span,
+                    span: span_slot(0),
                     scopes: scopes_with(&syntax.scopes, macro_scope),
                 })
             }
@@ -1695,7 +1666,7 @@ impl Expander {
                     )?;
                     return Ok(Syntax {
                         kind: SyntaxKind::List(vec![head, inner]),
-                        span: syntax.span,
+                        span: span_slot(0),
                         scopes: scopes_with(&syntax.scopes, macro_scope),
                     });
                 }
@@ -1708,7 +1679,7 @@ impl Expander {
 
                 Ok(Syntax {
                     kind: SyntaxKind::List(new_list),
-                    span: syntax.span,
+                    span: span_slot(0),
                     scopes: scopes_with(&syntax.scopes, macro_scope),
                 })
             }
@@ -1722,7 +1693,7 @@ impl Expander {
 
                 Ok(Syntax {
                     kind: SyntaxKind::BracedList(new_list),
-                    span: syntax.span,
+                    span: span_slot(0),
                     scopes: scopes_with(&syntax.scopes, macro_scope),
                 })
             }
@@ -1733,46 +1704,31 @@ impl Expander {
                     Self::substitute_rec_with_scope(index, subst_env, macro_scope, quasi_depth)?;
                 Ok(Syntax {
                     kind: SyntaxKind::Index(Box::new(new_base), Box::new(new_index)),
-                    span: syntax.span,
+                    span: span_slot(0),
                     scopes: scopes_with(&syntax.scopes, macro_scope),
                 })
             }
             _ => Ok(Syntax {
                 scopes: scopes_with(&syntax.scopes, macro_scope),
-                ..syntax.clone()
+                span: span_slot(0),
+                kind: syntax.kind.clone(),
             }),
         }
     }
 
-    fn remap_spans_for_scope(syntax: &Syntax, scope: ScopeId, call_site_span: Span) -> Syntax {
-        let span = if syntax.scopes.contains(&scope) {
-            call_site_span
-        } else {
-            syntax.span
-        };
-
-        let kind = match &syntax.kind {
-            SyntaxKind::List(list) => SyntaxKind::List(
-                list.iter()
-                    .map(|item| Self::remap_spans_for_scope(item, scope, call_site_span))
-                    .collect(),
-            ),
-            SyntaxKind::BracedList(list) => SyntaxKind::BracedList(
-                list.iter()
-                    .map(|item| Self::remap_spans_for_scope(item, scope, call_site_span))
-                    .collect(),
-            ),
-            SyntaxKind::Index(base, index) => SyntaxKind::Index(
-                Box::new(Self::remap_spans_for_scope(base, scope, call_site_span)),
-                Box::new(Self::remap_spans_for_scope(index, scope, call_site_span)),
-            ),
-            _ => syntax.kind.clone(),
-        };
-
-        Syntax {
-            kind,
-            span,
-            scopes: syntax.scopes.clone(),
+    fn remap_spans(syntax: &mut Syntax, location: &impl Fn(Span) -> Span) {
+        syntax.span = location(syntax.span);
+        match &mut syntax.kind {
+            SyntaxKind::List(items) | SyntaxKind::BracedList(items) => {
+                for item in items {
+                    Self::remap_spans(item, location);
+                }
+            }
+            SyntaxKind::Index(base, index) => {
+                Self::remap_spans(base, location);
+                Self::remap_spans(index, location);
+            }
+            _ => {}
         }
     }
 }
@@ -1848,6 +1804,123 @@ mod tests {
         let mut names = Vec::new();
         symbols(&expanded, &mut names);
         assert_eq!(names, vec!["add", "one", "one"]);
+    }
+
+    #[test]
+    fn expansion_visits_nested_children_in_order_and_skips_quotes() {
+        let mut expander = Expander::new();
+        expander.add_macro("idm".into(), vec!["x".into()], parse_single("x"));
+        let version = expander.macro_env_version();
+        let input = parse_single("(pair {(idm a)[(idm b)]} (quote (idm c)) (idm d))");
+        let once = expander.expand_syntax_once(input.clone()).unwrap();
+        assert_eq!(expander.last_expansion_env_version(), Some(version));
+        assert_eq!(
+            once.pretty_print_stable(),
+            "(pair {a[(idm b)]} (quote (idm c)) (idm d))"
+        );
+        let full = expander.expand_syntax(input).unwrap();
+        assert_eq!(
+            full.pretty_print_stable(),
+            "(pair {a[b]} (quote (idm c)) d)"
+        );
+    }
+
+    #[test]
+    fn cached_expansions_keep_each_call_and_argument_location() {
+        let mut expander = Expander::new();
+        expander.add_macro("wrap".into(), vec!["x".into()], parse_single("(tag x)"));
+        expander.set_macro_expansion_limits(1, 64);
+        let input = parse_single("((wrap {a[0]})\n  (wrap\n    {a[ 0 ]}))");
+        let expanded = expander.expand_syntax(input.clone()).unwrap();
+        let (SyntaxKind::List(calls), SyntaxKind::List(outputs)) = (input.kind, expanded.kind)
+        else {
+            panic!("expected a list of calls and their expansions");
+        };
+        assert_eq!(outputs.len(), 2);
+        for (call, output) in calls.iter().zip(outputs) {
+            let (SyntaxKind::List(args), SyntaxKind::List(items)) = (&call.kind, output.kind)
+            else {
+                panic!("expected a macro call and an expanded list");
+            };
+            assert_eq!(output.span, call.span);
+            assert_eq!(items[0].span, call.span);
+            assert_eq!(items[1], args[1]);
+        }
+    }
+
+    #[test]
+    fn duplicated_macro_arguments_do_not_merge_later_source_locations() {
+        let mut expander = Expander::new();
+        expander.add_macro(
+            "pair".into(),
+            vec!["x".into(), "y".into()],
+            parse_single("(p x y)"),
+        );
+        expander.add_macro("twice".into(), vec!["x".into()], parse_single("(pair x x)"));
+        expander.expand_syntax(parse_single("(twice a)")).unwrap();
+        let call = parse_single("(pair a a)");
+        let expanded = expander.expand_syntax(call.clone()).unwrap();
+        let (SyntaxKind::List(args), SyntaxKind::List(items)) = (call.kind, expanded.kind) else {
+            panic!("expected a macro call and an expanded list");
+        };
+        assert_eq!(items[1..], args[1..]);
+    }
+
+    #[test]
+    fn cached_duplicated_arguments_keep_binder_scope_and_step_budget() {
+        let mut expander = Expander::new();
+        expander.add_macro(
+            "make".into(),
+            vec!["x".into(), "y".into()],
+            parse_single("z"),
+        );
+        expander.add_macro("twice".into(), vec!["x".into()], parse_single("(make x x)"));
+        expander.set_macro_expansion_limits(2, 64);
+        let input = parse_single("(lam (twice a) Nat (make a a))");
+        let expanded = expander.expand_syntax(input).unwrap();
+        let SyntaxKind::List(parts) = expanded.kind else {
+            panic!("expected a lambda");
+        };
+        assert_eq!(parts[1].scopes, parts[3].scopes);
+        assert_ne!(parts[1].span, parts[3].span);
+    }
+
+    #[test]
+    fn nested_macro_argument_trace_uses_the_inner_source_location() {
+        let mut expander = Expander::new();
+        expander.add_macro("id".into(), vec!["x".into()], parse_single("x"));
+        let input = parse_single("  (id\n    (id 42))");
+        let SyntaxKind::List(parts) = &input.kind else {
+            panic!("expected a macro call");
+        };
+        let (output, trace) = expander.expand_syntax_with_trace(input.clone()).unwrap();
+        assert_eq!(trace.len(), 2);
+        assert_eq!(trace[0].span, input.span);
+        assert_eq!(trace[1].span, parts[1].span);
+        assert_eq!(output.span.line, 2);
+        assert_eq!(output.span.col, 8);
+    }
+
+    #[test]
+    fn cycle_diagnostic_labels_each_macro_call_once() {
+        let mut expander = Expander::new();
+        expander.add_macro("id".into(), vec!["x".into()], parse_single("x"));
+        expander.add_macro("spin".into(), vec![], parse_single("(spin)"));
+        let input = parse_single("\n  (id\n    (spin))");
+        let SyntaxKind::List(parts) = &input.kind else {
+            panic!("expected a macro call");
+        };
+        assert!(expander.expand_syntax(input.clone()).is_err());
+        let diagnostics = expander.take_pending_diagnostics();
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].span, Some(parts[1].span));
+        assert_eq!(
+            diagnostics[0].labels,
+            [
+                (input.span, "macro expansion: id".to_string()),
+                (parts[1].span, "macro expansion: spin".to_string()),
+            ]
+        );
     }
 
     #[test]

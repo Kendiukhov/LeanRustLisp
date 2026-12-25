@@ -391,10 +391,16 @@ mod tests {
         );
 
         let recursor = Rc::new(Term::Rec("Nat".to_string(), vec![Level::Zero]));
-        let add_one = Term::app(
-            Term::app(Term::app(Term::app(recursor, motive), base), step),
-            one.clone(),
-        );
+        let add = Term::app(Term::app(Term::app(recursor, motive), base), step);
+        // A raw term can have the same constructor number and arity as Nat.zero
+        // while belonging to a different inductive. It must stay neutral.
+        let foreign = Rc::new(Term::Ctor("Bool".into(), 0, vec![]));
+        let mismatch = Term::app(add.clone(), foreign);
+        assert!(matches!(
+            eval(&mismatch, &vec![], &env, Transparency::All),
+            Value::Neutral(_, _)
+        ));
+        let add_one = Term::app(add, one.clone());
 
         // Evaluate add_one
         let val = eval(&add_one, &vec![], &env, Transparency::All);
@@ -1742,7 +1748,7 @@ fn try_reduce_rec(
     };
 
     let (ctor_idx, ctor_args) = match &major.arg {
-        Value::Ctor(_, ctor_idx, _, ctor_args) => (*ctor_idx, ctor_args),
+        Value::Ctor(name, ctor_idx, _, ctor_args) if name == ind_name => (*ctor_idx, ctor_args),
         _ => return Ok(None),
     };
 
@@ -1765,7 +1771,7 @@ fn try_reduce_rec(
 
     // c_args includes params. We iterate from num_params to end.
     for i in rec.num_params..ctor_info.arity {
-        let field_val = ctor_args[i].clone();
+        let field_val = &ctor_args[i];
         res = apply_with_config(
             res,
             field_val.clone(),
@@ -1777,42 +1783,31 @@ fn try_reduce_rec(
 
         let rec_terms = ctor_info.rec_indices.get(i).and_then(|v| v.as_ref());
         if let Some(terms) = rec_terms {
-            let mut index_vals = Vec::new();
-            let mut env_vals = Vec::new();
-            for v in ctor_args.iter().take(i) {
-                env_vals.push(v.clone());
-            }
-            let env_vals: SharedEnv = Rc::new(env_vals);
-            for term in terms {
-                let idx_val = eval_with_config(term, &env_vals, global_env, transparency, config)?;
-                index_vals.push(idx_val);
-            }
-
             // Construct IH: Rec(params, motive, minors, indices, field_val)
-            let mut ih_args: Vec<Value> = Vec::new();
-            if rec.num_params > 0 {
-                ih_args.extend(args[0..rec.num_params].iter().map(|item| item.arg.clone()));
-            }
-            ih_args.push(args[rec.num_params].arg.clone());
-            if rec.num_ctors > 0 {
-                ih_args.extend(
-                    args[rec.num_params + 1..rec.num_params + 1 + rec.num_ctors]
-                        .iter()
-                        .map(|item| item.arg.clone()),
-                );
-            }
+            let mut ih_args = Vec::with_capacity(rec.expected_args);
+            let prefix = &args[..rec.num_params + 1 + rec.num_ctors];
+            ih_args.extend(prefix.iter().map(|item| item.arg.clone()));
             if rec.num_indices > 0 {
-                if index_vals.len() != rec.num_indices {
+                if terms.len() != rec.num_indices {
                     return Ok(None);
                 }
-                ih_args.extend(index_vals.into_iter());
+                let env_vals = Rc::new(ctor_args[..i].to_vec());
+                for term in terms {
+                    ih_args.push(eval_with_config(
+                        term,
+                        &env_vals,
+                        global_env,
+                        transparency,
+                        config,
+                    )?);
+                }
             }
-            ih_args.push(field_val);
+            ih_args.push(field_val.clone());
 
             let ih_val = apply_recursor_with_args(
                 ind_name,
                 levels,
-                &ih_args,
+                ih_args,
                 global_env,
                 transparency,
                 config,
@@ -1839,7 +1834,7 @@ fn try_reduce_rec(
 fn apply_recursor_with_args(
     ind_name: &str,
     levels: &[Level],
-    args: &[Value],
+    args: Vec<Value>,
     global_env: &Env,
     transparency: Transparency,
     config: &mut EvalConfig,
@@ -1849,7 +1844,7 @@ fn apply_recursor_with_args(
         Vec::new(),
     );
     for arg in args {
-        value = apply_with_config(value, arg.clone(), None, global_env, transparency, config)?;
+        value = apply_with_config(value, arg, None, global_env, transparency, config)?;
     }
     Ok(value)
 }

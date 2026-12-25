@@ -1,5 +1,5 @@
 use crate::driver;
-use frontend::diagnostics::DiagnosticCollector;
+use frontend::diagnostics::{DiagnosticCollector, Level};
 use frontend::macro_expander::{Expander, ExpansionError, MacroTraceEntry};
 use frontend::parser::{ParseError, Parser};
 use frontend::surface::Syntax;
@@ -21,8 +21,12 @@ pub enum ExpandError {
 impl std::fmt::Display for ExpandError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ExpandError::Parse(err) => write!(f, "Parse Error: {:?}", err),
-            ExpandError::Expansion(err) => write!(f, "Expansion Error: {:?}", err),
+            ExpandError::Parse(err) => {
+                write!(f, "Parse Error: [{}] {:?}", err.diagnostic_code(), err)
+            }
+            ExpandError::Expansion(err) => {
+                write!(f, "Expansion Error: [{}] {}", err.diagnostic_code(), err)
+            }
             ExpandError::Import(err) => write!(f, "Import Error: {}", err),
         }
     }
@@ -38,18 +42,29 @@ pub fn expand_source_with_imports(
     let exprs = parser.parse().map_err(ExpandError::Parse)?;
     let module_id = driver::module_id_for_source(filename);
     let mut diagnostics = DiagnosticCollector::new();
-    let filtered = driver::apply_macro_imports(expander, &module_id, exprs, &mut diagnostics)
-        .map_err(|err| ExpandError::Import(format!("{:?}", err)))?;
+    let filtered = driver::apply_macro_imports(expander, &module_id, exprs, &mut diagnostics);
     if diagnostics.has_errors() {
         let summary = diagnostics
             .diagnostics
             .iter()
-            .map(|d| d.message.clone())
+            .map(|d| d.message_with_code())
             .collect::<Vec<_>>()
             .join("; ");
         return Err(ExpandError::Import(summary));
     }
+    let filtered = filtered.map_err(|err| ExpandError::Import(format!("{:?}", err)))?;
+    // On failure leave the structured diagnostic and expansion trace for the caller.
     let output = format_expansions(filtered, expander, mode)?;
+    // Imported modules report through the driver, local calls through the expander.
+    for diagnostic in diagnostics
+        .diagnostics
+        .into_iter()
+        .chain(expander.take_pending_diagnostics())
+    {
+        if diagnostic.level == Level::Warning {
+            eprintln!("Warning: {}", diagnostic.message_with_code());
+        }
+    }
     expander.mark_module_loaded(&module_id);
     Ok(output)
 }
@@ -61,7 +76,9 @@ pub fn expand_and_format(
 ) -> Result<String, ExpandError> {
     let mut parser = Parser::new(input);
     let exprs = parser.parse().map_err(ExpandError::Parse)?;
-    format_expansions(exprs, expander, mode)
+    let output = format_expansions(exprs, expander, mode)?;
+    let _ = expander.take_pending_diagnostics();
+    Ok(output)
 }
 
 pub fn load_macros_from_source(expander: &mut Expander, source: &str) -> Result<(), ExpandError> {
@@ -114,7 +131,6 @@ fn format_expansions(
         }
     }
 
-    let _ = expander.take_pending_diagnostics();
     Ok(output)
 }
 

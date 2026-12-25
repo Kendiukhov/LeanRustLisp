@@ -351,6 +351,13 @@ fn test_ast_hash_stability() {
     );
 }
 
+#[test]
+fn pretty_print_preserves_delimiters_literals_and_escapes() {
+    let input = r#"(f () {} {x[0] _ -42 1.20} "λ\\\"\n\r\t")"#;
+    let forms = Parser::new(input).parse().unwrap();
+    assert_eq!(forms[0].pretty_print_stable(), input);
+}
+
 /// Test: Syntax pretty-printing is deterministic
 #[test]
 fn test_pretty_print_determinism() {

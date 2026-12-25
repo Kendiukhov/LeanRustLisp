@@ -20,4 +20,4 @@ LRL macros are **syntactic transformations** that operate on the `Syntax` tree (
 ## Tooling
 
 *   **REPL**: Use `:expand-1 <expr>` (single step), `:expand-full <expr>` or `:expand <expr>` (full), and `:trace-expand <expr>` (full + trace). Toggle trace during normal processing with `:trace-macros on|off`.
-*   **CLI**: Use `--expand-1`, `--expand-full`, or `--trace-expand` to print expansion output for a file (prelude macros loaded). `--show-expanded` remains as a legacy verbose mode during processing. Use `--trace-macros` to print macro traces during normal runs/compiles.
+*   **CLI**: Use `--expand-1`, `--expand-full`, or `--trace-expand` to inspect a file with prelude macros loaded. These modes stop after expansion. They do not type-check or run the program. Use `--show-expanded` or `--trace-macros` to inspect macros during normal processing.
